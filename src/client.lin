@@ -1,0 +1,508 @@
+//! Pure-Lin NATS TCP client built on `std.net` with decoupled streaming codec,
+//! publish/subscribe, request-reply, headers, and flush support.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.strings
+
+pub struct Options {
+	pub host: String
+	pub port: I64
+	pub connect: ConnectOptions
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	pub inboxPrefix: String
+}
+
+def Options {
+	/// Connection configuration options for `Client.ConnectWithOptions`.
+
+	/// Returns default NATS connection options (`127.0.0.1:4222`, headers enabled, no timeouts).
+	pub fun Default() -> Options {
+		Options{
+			host: "127.0.0.1"
+			port: 4222
+			connect: ConnectOptions.Default()
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			inboxPrefix: "_INBOX.lin."
+		}
+	}
+}
+
+pub struct Subscription {
+	pub sid: String
+	pub subject: String
+	pub queueGroup: String
+}
+
+pub struct Client {
+	stream: net.TcpStream
+	decoder: Decoder
+	serverInfo: ServerInfo
+	nextSid: I64
+	nextInbox: I64
+	closed: Bool
+	verbose: Bool
+	inboxPrefix: String
+	pendingMsgs: List[Message]
+	activeSubs: Map[String, Subscription]
+}
+
+def Client {
+	/// Handle describing an active NATS subscription created via `Subscribe` or `QueueSubscribe`.
+
+	/// A NATS TCP client built on `std.net.TcpStream` and the streaming NATS `Decoder`.
+	///
+	/// Call `Close()` (or `defer { client.Close() }`) when finished.
+
+	/// Connects to a NATS server at `host:port` using default options and completes the
+	/// `INFO` / `CONNECT` / `PING` / `PONG` handshake.
+	pub fun Connect(host: String, port: I64) -> Client ! NatsError {
+		var opts = Options.Default()
+		opts.host = host
+		opts.port = port
+		Client.ConnectWithOptions(opts)
+	}
+
+	/// Connects to a NATS server using full `Options` and completes the protocol handshake.
+
+	pub fun ConnectWithOptions(opts: Options) -> Client ! NatsError {
+		if opts.port <= 0 || opts.port > 65535 {
+			return .Err(NatsError.InvalidArgument("invalid port: " + opts.port.ToString()))
+		}
+		if opts.inboxPrefix.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("inboxPrefix must not be empty"))
+		}
+		let ip = match net.ResolveHost(opts.host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(NatsError.Io("resolve host failed: " + e))
+		}
+		var stream = match net.TcpStream.Connect(ip, opts.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(NatsError.Io("connect failed: " + e))
+		}
+		if opts.readTimeoutMs > 0 {
+			stream.SetReadTimeoutMs(opts.readTimeoutMs)
+		}
+		if opts.writeTimeoutMs > 0 {
+			stream.SetWriteTimeoutMs(opts.writeTimeoutMs)
+		}
+		var client = Client{
+			stream: stream
+			decoder: Decoder.New()
+			serverInfo: ServerInfo.Empty()
+			nextSid: 1
+			nextInbox: 1
+			closed: false
+			verbose: opts.connect.verbose
+			inboxPrefix: opts.inboxPrefix
+			pendingMsgs: []
+			activeSubs: [:]
+		}
+
+		// Step 1: Read initial INFO from server.
+		let firstOp = match client.ReadServerOp() {
+			.Ok(op) => op
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+		match firstOp {
+			.Info(info) => {
+				client.serverInfo = info
+			}
+			.Err(msg) => {
+				client.Close()
+				return .Err(NatsError.Server(msg))
+			}
+			_ => {
+				client.Close()
+				return .Err(NatsError.Protocol("expected initial INFO frame from NATS server"))
+			}
+		}
+
+		// Step 2: Send CONNECT + PING to validate connection and credentials.
+		let handshake = EncodeConnect(opts.connect) + EncodePing()
+		match client.SendAll(handshake) {
+			.Ok(_) => {}
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+
+		// Step 3: Wait for PONG (skipping +OK in verbose mode and handling server PING/INFO).
+		match client.WaitForPong() {
+			.Ok(_) => {}
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+
+		.Ok(client)
+	}
+
+	/// Returns the latest `ServerInfo` advertised by the server.
+
+	pub fun ServerInfo(self) -> ServerInfo {
+		self.serverInfo
+	}
+
+	/// Returns `true` if `Close()` has been called on this client.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Returns the number of incoming messages currently buffered locally.
+
+	pub fun PendingCount(self) -> I64 {
+		self.pendingMsgs.Len()
+	}
+
+	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
+
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		self.stream.SetReadTimeoutMs(ms)
+	}
+
+	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
+
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		self.stream.SetWriteTimeoutMs(ms)
+	}
+
+	/// Generates a unique inbox subject string for request-reply operations.
+
+	pub fun NewInbox(var self) -> String {
+		let id = self.nextInbox
+		self.nextInbox += 1
+		self.inboxPrefix + id.ToString()
+	}
+
+	// --- Publish API ---
+
+	/// Publishes `payload` to `subject` (`PUB <subject> <#bytes>`).
+
+	pub fun Publish(var self, subject: String, payload: String) -> Unit ! NatsError {
+		self.PublishRequest(subject, "", payload)
+	}
+
+	/// Publishes `payload` to `subject` with a `replyTo` subject (`PUB <subject> <replyTo> <#bytes>`).
+
+	pub fun PublishRequest(var self, subject: String, replyTo: String, payload: String) -> Unit ! NatsError {
+		let wire = try EncodePub(subject, replyTo, payload)
+		try self.SendAll(wire)
+		if self.verbose {
+			try self.WaitForOk()
+		}
+		.Ok(.())
+	}
+
+	/// Publishes `payload` with NATS `headers` to `subject` (`HPUB <subject> <#hdr> <#total>`).
+
+	pub fun PublishWithHeaders(var self, subject: String, headers: Headers, payload: String) -> Unit ! NatsError {
+		self.PublishRequestWithHeaders(subject, "", headers, payload)
+	}
+
+	/// Publishes `payload` with NATS `headers` and `replyTo` to `subject` (`HPUB`).
+
+	pub fun PublishRequestWithHeaders(var self, subject: String, replyTo: String, headers: Headers, payload: String) -> Unit ! NatsError {
+		let wire = try EncodeHPub(subject, replyTo, headers, payload)
+		try self.SendAll(wire)
+		if self.verbose {
+			try self.WaitForOk()
+		}
+		.Ok(.())
+	}
+
+	/// Publishes a `Message`, using `HPUB` when `msg.headers` is present and `PUB` otherwise.
+
+	pub fun PublishMsg(var self, msg: Message) -> Unit ! NatsError {
+		match msg.headers {
+			.Some(h) => self.PublishRequestWithHeaders(msg.subject, msg.replyTo, h, msg.payload)
+			.None => self.PublishRequest(msg.subject, msg.replyTo, msg.payload)
+		}
+	}
+
+	// --- Subscribe / Unsubscribe API ---
+
+	/// Subscribes to `subject` (`SUB <subject> <sid>`).
+
+	pub fun Subscribe(var self, subject: String) -> Subscription ! NatsError {
+		self.QueueSubscribe(subject, "")
+	}
+
+	/// Subscribes to `subject` as part of `queueGroup` (`SUB <subject> <queueGroup> <sid>`).
+
+	pub fun QueueSubscribe(var self, subject: String, queueGroup: String) -> Subscription ! NatsError {
+		let sid = self.nextSid.ToString()
+		let wire = try EncodeSub(subject, queueGroup, sid)
+		try self.SendAll(wire)
+		if self.verbose {
+			try self.WaitForOk()
+		}
+		self.nextSid += 1
+		let sub = Subscription{ sid: sid; subject: subject; queueGroup: queueGroup }
+		self.activeSubs.Set(sid, sub)
+		.Ok(sub)
+	}
+
+	/// Unsubscribes immediately from subscription `sid` (`UNSUB <sid>`).
+
+	pub fun Unsubscribe(var self, sid: String) -> Unit ! NatsError {
+		let wire = try EncodeUnsub(sid, .None)
+		try self.SendAll(wire)
+		if self.verbose {
+			try self.WaitForOk()
+		}
+		_ = self.activeSubs.Delete(sid)
+		.Ok(.())
+	}
+
+	/// Automatically unsubscribes from `sid` after receiving `maxMsgs` messages (`UNSUB <sid> <maxMsgs>`).
+
+	pub fun UnsubscribeAfter(var self, sid: String, maxMsgs: I64) -> Unit ! NatsError {
+		let wire = try EncodeUnsub(sid, .Some(maxMsgs))
+		try self.SendAll(wire)
+		if self.verbose {
+			try self.WaitForOk()
+		}
+		if maxMsgs == 0 {
+			_ = self.activeSubs.Delete(sid)
+		}
+		.Ok(.())
+	}
+
+	// --- Receiving Messages ---
+
+	/// Returns the next message delivered to any subscription on this connection.
+	///
+	/// Automatically responds `PONG` to server `PING` frames and skips `+OK`/`PONG`/`INFO`.
+
+	pub fun NextMsg(var self) -> Message ! NatsError {
+		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
+		if self.pendingMsgs.Len() > 0 { return .Ok(self.PopPendingAt(0)) }
+		for true {
+			let op = try self.ReadServerOp()
+			match op {
+				.Msg(m) => return .Ok(m)
+				.HMsg(m) => return .Ok(m)
+				.Ping => {
+					try self.SendAll(EncodePong())
+				}
+				.Info(info) => {
+					self.serverInfo = info
+				}
+				.Ok => {}
+				.Pong => {}
+				.Err(msg) => return .Err(NatsError.Server(msg))
+			}
+		}
+		.Err(NatsError.Incomplete("unexpected EOF"))
+	}
+
+	/// Returns the next message matching subscription `sid`.
+	///
+	/// Any messages arriving for other subscriptions are buffered in FIFO order for later retrieval.
+
+	pub fun NextMsgFor(var self, sid: String) -> Message ! NatsError {
+		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
+		var i = 0
+		for i < self.pendingMsgs.Len() {
+			if self.pendingMsgs[i].sid == sid { return .Ok(self.PopPendingAt(i)) }
+			i += 1
+		}
+		for true {
+			let op = try self.ReadServerOp()
+			match op {
+				.Msg(m) => {
+					if m.sid == sid { return .Ok(m) }
+					self.pendingMsgs.Push(m)
+				}
+				.HMsg(m) => {
+					if m.sid == sid { return .Ok(m) }
+					self.pendingMsgs.Push(m)
+				}
+				.Ping => {
+					try self.SendAll(EncodePong())
+				}
+				.Info(info) => {
+					self.serverInfo = info
+				}
+				.Ok => {}
+				.Pong => {}
+				.Err(msg) => return .Err(NatsError.Server(msg))
+			}
+		}
+		.Err(NatsError.Incomplete("unexpected EOF"))
+	}
+
+	// --- Request / Reply ---
+
+	/// Performs a synchronous request-reply on `subject` using a temporary inbox subscription.
+	///
+	/// Returns `.Err(NatsError.NoResponders)` if the server replies with a NATS `503` status header.
+
+	pub fun Request(var self, subject: String, payload: String) -> Message ! NatsError {
+		let inbox = self.NewInbox()
+		let sub = try self.Subscribe(inbox)
+		try self.UnsubscribeAfter(sub.sid, 1)
+		try self.PublishRequest(subject, inbox, payload)
+		let reply = try self.NextMsgFor(sub.sid)
+		_ = self.activeSubs.Delete(sub.sid)
+		if reply.Status() == "503" {
+			return .Err(NatsError.NoResponders("no responders available for request on " + subject))
+		}
+		.Ok(reply)
+	}
+
+	/// Performs a synchronous request-reply on `subject` with NATS `headers`.
+
+	pub fun RequestWithHeaders(var self, subject: String, headers: Headers, payload: String) -> Message ! NatsError {
+		let inbox = self.NewInbox()
+		let sub = try self.Subscribe(inbox)
+		try self.UnsubscribeAfter(sub.sid, 1)
+		try self.PublishRequestWithHeaders(subject, inbox, headers, payload)
+		let reply = try self.NextMsgFor(sub.sid)
+		_ = self.activeSubs.Delete(sub.sid)
+		if reply.Status() == "503" {
+			return .Err(NatsError.NoResponders("no responders available for request on " + subject))
+		}
+		.Ok(reply)
+	}
+
+	// --- Flush / Ping ---
+
+	/// Flushes outbound commands to the server by sending `PING` and awaiting `PONG`.
+	///
+	/// Any `MSG`/`HMSG` frames received before `PONG` are preserved in the local message queue.
+
+	pub fun Flush(var self) -> Unit ! NatsError {
+		try self.SendAll(EncodePing())
+		self.WaitForPong()
+	}
+
+	/// Sends a `PING` and waits for `PONG` (equivalent to `Flush`).
+
+	pub fun Ping(var self) -> Unit ! NatsError {
+		self.Flush()
+	}
+
+	// --- Internal Wire Helpers ---
+
+	fun SendAll(var self, payload: String) -> Unit ! NatsError {
+		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
+		var pos = 0
+		let total = payload.Len()
+		for pos < total {
+			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
+			match self.stream.Send(chunk) {
+				.Ok(n) => {
+					if n <= 0 { return .Err(NatsError.Io("socket wrote 0 bytes")) }
+					pos += n
+				}
+				.Err(e) => return .Err(NatsError.Io(e))
+			}
+		}
+		.Ok(.())
+	}
+
+	fun ReadServerOp(var self) -> ServerOp ! NatsError {
+		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
+		for true {
+			if let .Some(op) = try self.decoder.DecodeNext() {
+				return .Ok(op)
+			}
+			match self.stream.Recv(4096) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						return .Err(NatsError.Incomplete("connection closed by peer (EOF)"))
+					}
+					self.decoder.FeedString(chunk)
+				}
+				.Err(e) => return .Err(NatsError.Io(e))
+			}
+		}
+		.Err(NatsError.Incomplete("unexpected EOF"))
+	}
+
+	fun WaitForPong(var self) -> Unit ! NatsError {
+		for true {
+			let op = try self.ReadServerOp()
+			match op {
+				.Pong => return .Ok(.())
+				.Ping => {
+					try self.SendAll(EncodePong())
+				}
+				.Info(info) => {
+					self.serverInfo = info
+				}
+				.Ok => {}
+				.Msg(m) => {
+					self.pendingMsgs.Push(m)
+				}
+				.HMsg(m) => {
+					self.pendingMsgs.Push(m)
+				}
+				.Err(msg) => return .Err(NatsError.Server(msg))
+			}
+		}
+		.Err(NatsError.Incomplete("unexpected EOF while waiting for PONG"))
+	}
+
+	fun WaitForOk(var self) -> Unit ! NatsError {
+		for true {
+			let op = try self.ReadServerOp()
+			match op {
+				.Ok => return .Ok(.())
+				.Ping => {
+					try self.SendAll(EncodePong())
+				}
+				.Info(info) => {
+					self.serverInfo = info
+				}
+				.Pong => {}
+				.Msg(m) => {
+					self.pendingMsgs.Push(m)
+				}
+				.HMsg(m) => {
+					self.pendingMsgs.Push(m)
+				}
+				.Err(msg) => return .Err(NatsError.Server(msg))
+			}
+		}
+		.Err(NatsError.Incomplete("unexpected EOF while waiting for +OK"))
+	}
+
+	fun PopPendingAt(var self, index: I64) -> Message {
+		let target = self.pendingMsgs[index]
+		let rest: List[Message] = []
+		var i = 0
+		for i < self.pendingMsgs.Len() {
+			if i != index {
+				rest.Push(self.pendingMsgs[i])
+			}
+			i += 1
+		}
+		self.pendingMsgs = rest
+		target
+	}
+}
+
+def Client: Close {
+	/// Closes the underlying TCP connection and clears internal buffers (idempotent).
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+			self.decoder.Clear()
+			self.pendingMsgs.Clear()
+			self.activeSubs = [:]
+		}
+	}
+}

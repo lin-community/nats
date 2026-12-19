@@ -1,0 +1,543 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+@Test
+fun TestEncodeDecodeInfo(t: ^testing.Test) {
+	let rawJson = "{\"server_id\":\"NATS1\",\"server_name\":\"demo\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"auth_required\":false,\"tls_required\":false,\"client_id\":42,\"client_ip\":\"127.0.0.1\",\"nonce\":\"abc123\",\"jetstream\":true,\"connect_urls\":[\"127.0.0.1:4222\",\"127.0.0.1:4223\"]}"
+	let wire = EncodeInfo(rawJson)
+	t.Equal(wire, "INFO " + rawJson + "\r\n")
+
+	match DecodeServerOp(wire) {
+		.Ok(.Info(info)) => {
+			t.Equal(info.serverId, "NATS1")
+			t.Equal(info.serverName, "demo")
+			t.Equal(info.version, "2.10.0")
+			t.Equal(info.proto, 1)
+			t.Equal(info.host, "127.0.0.1")
+			t.Equal(info.port, 4222)
+			t.Assert(info.headers)
+			t.Equal(info.maxPayload, 1048576)
+			t.Assert(!info.authRequired)
+			t.Assert(!info.tlsRequired)
+			t.Equal(info.clientId, 42)
+			t.Equal(info.clientIp, "127.0.0.1")
+			t.Equal(info.nonce, "abc123")
+			t.Assert(info.jetstream)
+			t.Equal(info.connectUrls.Len(), 2)
+			t.Equal(info.connectUrls[0], "127.0.0.1:4222")
+			t.Equal(info.connectUrls[1], "127.0.0.1:4223")
+		}
+		.Ok(_) => t.Fail("expected ServerOp.Info")
+		.Err(e) => t.Fail("decode INFO failed: " + e.ToString())
+	}
+
+	// Case-insensitive keyword
+	match DecodeServerOp("info {\"server_id\":\"low\"}\r\n") {
+		.Ok(.Info(info)) => t.Equal(info.serverId, "low")
+		_ => t.Fail("expected lowercase info to decode")
+	}
+}
+
+@Test
+fun TestEncodeDecodeConnect(t: ^testing.Test) {
+	var opts = ConnectOptions.Default()
+	opts.verbose = true
+	opts.pedantic = true
+	opts.authToken = "tok-secret"
+	opts.user = "alice"
+	opts.pass = "pw123"
+	opts.name = "lin-test-client"
+	opts.echo = false
+
+	let wire = EncodeConnect(opts)
+	t.Assert(wire.StartsWith("CONNECT {"))
+	t.Assert(wire.EndsWith("}\r\n"))
+
+	match DecodeClientOp(wire) {
+		.Ok(.Connect(parsed)) => {
+			t.Assert(parsed.verbose)
+			t.Assert(parsed.pedantic)
+			t.Assert(!parsed.tlsRequired)
+			t.Equal(parsed.authToken, "tok-secret")
+			t.Equal(parsed.user, "alice")
+			t.Equal(parsed.pass, "pw123")
+			t.Equal(parsed.name, "lin-test-client")
+			t.Equal(parsed.lang, "lin")
+			t.Equal(parsed.version, "0.1.0")
+			t.Equal(parsed.protocol, 1)
+			t.Assert(!parsed.echo)
+			t.Assert(parsed.headers)
+			t.Assert(parsed.noResponders)
+		}
+		.Ok(_) => t.Fail("expected ClientOp.Connect")
+		.Err(e) => t.Fail("decode CONNECT failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestEncodeDecodePub(t: ^testing.Test) {
+	let w1 = EncodePub("orders.created", "", "hello\r\nworld").Ok() ?? ""
+	t.Equal(w1, "PUB orders.created 12\r\nhello\r\nworld\r\n")
+
+	match DecodeClientOp(w1) {
+		.Ok(.Pub{ subject: s; replyTo: r; payload: p }) => {
+			t.Equal(s, "orders.created")
+			t.Equal(r, "")
+			t.Equal(p, "hello\r\nworld")
+		}
+		_ => t.Fail("expected ClientOp.Pub without replyTo")
+	}
+
+	let w2 = EncodePub("svc.time", "_INBOX.1", "").Ok() ?? ""
+	t.Equal(w2, "PUB svc.time _INBOX.1 0\r\n\r\n")
+
+	match DecodeClientOp(w2) {
+		.Ok(.Pub{ subject: s; replyTo: r; payload: p }) => {
+			t.Equal(s, "svc.time")
+			t.Equal(r, "_INBOX.1")
+			t.Equal(p, "")
+		}
+		_ => t.Fail("expected ClientOp.Pub with replyTo")
+	}
+}
+
+@Test
+fun TestEncodeDecodeHPub(t: ^testing.Test) {
+	var hdrs = Headers.New()
+	hdrs.Add("X-Trace", "t-1")
+	hdrs.Add("X-Tag", "a")
+	hdrs.Add("X-Tag", "b")
+
+	let wire = EncodeHPub("events.user", "_INBOX.9", hdrs, "payload").Ok() ?? ""
+	t.Assert(wire.StartsWith("HPUB events.user _INBOX.9 "))
+
+	match DecodeClientOp(wire) {
+		.Ok(.HPub{ subject: s; replyTo: r; headers: h; payload: p }) => {
+			t.Equal(s, "events.user")
+			t.Equal(r, "_INBOX.9")
+			t.Equal(p, "payload")
+			t.Equal(h.Get("x-trace") ?? "", "t-1")
+			let tags = h.GetAll("X-TAG")
+			t.Equal(tags.Len(), 2)
+			t.Equal(tags[0], "a")
+			t.Equal(tags[1], "b")
+		}
+		.Ok(_) => t.Fail("expected ClientOp.HPub")
+		.Err(e) => t.Fail("decode HPUB failed: " + e.ToString())
+	}
+
+	// HPUB without replyTo and empty payload
+	var statusHdrs = Headers.WithStatus("503", "No Responders")
+	let w2 = EncodeHPub("svc.empty", "", statusHdrs, "").Ok() ?? ""
+	match DecodeClientOp(w2) {
+		.Ok(.HPub{ subject: s; replyTo: r; headers: h; payload: p }) => {
+			t.Equal(s, "svc.empty")
+			t.Equal(r, "")
+			t.Equal(h.status, "503")
+			t.Equal(h.description, "No Responders")
+			t.Equal(p, "")
+		}
+		_ => t.Fail("expected status HPUB")
+	}
+}
+
+@Test
+fun TestEncodeDecodeSubAndUnsub(t: ^testing.Test) {
+	let s1 = EncodeSub("foo.*", "", "1").Ok() ?? ""
+	t.Equal(s1, "SUB foo.* 1\r\n")
+	match DecodeClientOp(s1) {
+		.Ok(.Sub{ subject: s; queueGroup: q; sid }) => {
+			t.Equal(s, "foo.*")
+			t.Equal(q, "")
+			t.Equal(sid, "1")
+		}
+		_ => t.Fail("expected SUB without queue")
+	}
+
+	let s2 = EncodeSub("jobs.>", "workers", "2").Ok() ?? ""
+	t.Equal(s2, "SUB jobs.> workers 2\r\n")
+	match DecodeClientOp(s2) {
+		.Ok(.Sub{ subject: s; queueGroup: q; sid }) => {
+			t.Equal(s, "jobs.>")
+			t.Equal(q, "workers")
+			t.Equal(sid, "2")
+		}
+		_ => t.Fail("expected SUB with queue")
+	}
+
+	let u1 = EncodeUnsub("1", .None).Ok() ?? ""
+	t.Equal(u1, "UNSUB 1\r\n")
+	match DecodeClientOp(u1) {
+		.Ok(.Unsub{ sid; maxMsgs: max }) => {
+			t.Equal(sid, "1")
+			t.Assert(match max {
+				.None => true
+				_ => false
+			})
+		}
+		_ => t.Fail("expected UNSUB without maxMsgs")
+	}
+
+	let u2 = EncodeUnsub("2", .Some(5)).Ok() ?? ""
+	t.Equal(u2, "UNSUB 2 5\r\n")
+	match DecodeClientOp(u2) {
+		.Ok(.Unsub{ sid; maxMsgs: max }) => {
+			t.Equal(sid, "2")
+			t.Equal(max ?? -1, 5)
+		}
+		_ => t.Fail("expected UNSUB with maxMsgs")
+	}
+}
+
+@Test
+fun TestEncodeDecodeMsgAndHMsg(t: ^testing.Test) {
+	let m1 = Message{
+		subject: "chat.room1"
+		sid: "7"
+		replyTo: ""
+		headers: .None
+		payload: "hi"
+	}
+	let w1 = EncodeMsg(m1).Ok() ?? ""
+	t.Equal(w1, "MSG chat.room1 7 2\r\nhi\r\n")
+	match DecodeServerOp(w1) {
+		.Ok(.Msg(decoded)) => {
+			t.Equal(decoded.subject, "chat.room1")
+			t.Equal(decoded.sid, "7")
+			t.Equal(decoded.replyTo, "")
+			t.Assert(!decoded.HasHeaders())
+			t.Equal(decoded.payload, "hi")
+		}
+		_ => t.Fail("expected ServerOp.Msg")
+	}
+
+	let m2 = Message{
+		subject: "rpc.sum"
+		sid: "8"
+		replyTo: "_INBOX.42"
+		headers: .None
+		payload: "1+2"
+	}
+	let w2 = EncodeMsg(m2).Ok() ?? ""
+	t.Equal(w2, "MSG rpc.sum 8 _INBOX.42 3\r\n1+2\r\n")
+	match DecodeServerOp(w2) {
+		.Ok(.Msg(decoded)) => {
+			t.Equal(decoded.replyTo, "_INBOX.42")
+			t.Equal(decoded.payload, "1+2")
+		}
+		_ => t.Fail("expected ServerOp.Msg with replyTo")
+	}
+
+	var hdrs = Headers.WithStatus("200", "OK")
+	hdrs.Add("Content-Type", "application/json")
+	hdrs.Set("Content-Type", "text/plain")
+	hdrs.Add("X-Custom", "v1")
+	hdrs.Add("X-Custom", "v2")
+	t.Assert(hdrs.Has("content-type"))
+	t.Equal(hdrs.Len(), 3)
+	t.Assert(hdrs.Del("X-Custom"))
+	t.Assert(!hdrs.Del("X-Missing"))
+	hdrs.Add("X-Id", "99")
+
+	let hm = Message{
+		subject: "orders.v2"
+		sid: "9"
+		replyTo: "_INBOX.77"
+		headers: .Some(hdrs)
+		payload: "body\r\ndata"
+	}
+	let hw = EncodeHMsg(hm).Ok() ?? ""
+	match DecodeServerOp(hw) {
+		.Ok(.HMsg(decoded)) => {
+			t.Equal(decoded.subject, "orders.v2")
+			t.Equal(decoded.sid, "9")
+			t.Equal(decoded.replyTo, "_INBOX.77")
+			t.Assert(decoded.HasHeaders())
+			t.Equal(decoded.Status(), "200")
+			t.Equal(decoded.Header("content-type") ?? "", "text/plain")
+			t.Equal(decoded.Header("x-id") ?? "", "99")
+			t.Equal(decoded.payload, "body\r\ndata")
+		}
+		.Ok(_) => t.Fail("expected ServerOp.HMsg")
+		.Err(e) => t.Fail("decode HMSG failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestEncodeDecodeControlOps(t: ^testing.Test) {
+	t.Equal(EncodePing(), "PING\r\n")
+	t.Equal(EncodePong(), "PONG\r\n")
+	t.Equal(EncodeOk(), "+OK\r\n")
+	t.Equal(EncodeErr("Authorization Violation"), "-ERR 'Authorization Violation'\r\n")
+
+	let all = "ping\r\npong\r\n+ok\r\n-err 'Slow Consumer'\r\n-ERR plain error\r\n"
+	let ops = match DecodeAllServerOps(all) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("DecodeAllServerOps failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ops.Len(), 5)
+	t.Assert(match ops[0] {
+		.Ping => true
+		_ => false
+	})
+	t.Assert(match ops[1] {
+		.Pong => true
+		_ => false
+	})
+	t.Assert(match ops[2] {
+		.Ok => true
+		_ => false
+	})
+	t.Assert(match ops[3] {
+		.Err(msg) => msg == "Slow Consumer"
+		_ => false
+	})
+	t.Assert(match ops[4] {
+		.Err(msg) => msg == "plain error"
+		_ => false
+	})
+}
+
+@Test
+fun TestStreamingPartialAndChunkedFrames(t: ^testing.Test) {
+	var hdrs = Headers.New()
+	hdrs.Add("K", "V")
+	let wire = EncodeInfo("{\"server_id\":\"S1\"}") + EncodeOk() + (EncodeMsg(Message{
+		subject: "a.b"
+		sid: "1"
+		replyTo: ""
+		headers: .None
+		payload: "hello"
+	}).Ok() ?? "") + (EncodeHMsg(Message{
+		subject: "c.d"
+		sid: "2"
+		replyTo: "r.1"
+		headers: .Some(hdrs)
+		payload: "world"
+	}).Ok() ?? "") + EncodePing() + EncodePong() + EncodeErr("oops")
+
+	// Feed 1 byte at a time into Server Decoder
+	var dec = Decoder.New()
+	let decoded: List[ServerOp] = []
+	var i = 0
+	for i < wire.Len() {
+		dec.FeedString(wire.Slice(i, i + 1))
+		for true {
+			match dec.DecodeNext() {
+				.Ok(.Some(op)) => decoded.Push(op)
+				.Ok(.None) => break
+				.Err(e) => {
+					t.Fail("1-byte streaming decode failed at offset " + i.ToString() + ": " + e.ToString())
+					return
+				}
+			}
+		}
+		i += 1
+	}
+	t.Equal(dec.Buffered(), 0)
+	t.Equal(decoded.Len(), 7)
+	t.Assert(match decoded[0] {
+		.Info(info) => info.serverId == "S1"
+		_ => false
+	})
+	t.Assert(match decoded[1] {
+		.Ok => true
+		_ => false
+	})
+	t.Assert(match decoded[2] {
+		.Msg(m) => m.subject == "a.b" && m.payload == "hello"
+		_ => false
+	})
+	t.Assert(match decoded[3] {
+		.HMsg(m) => m.subject == "c.d" && m.replyTo == "r.1" && m.Header("k") ?? "" == "V" && m.payload == "world"
+		_ => false
+	})
+	t.Assert(match decoded[4] {
+		.Ping => true
+		_ => false
+	})
+	t.Assert(match decoded[5] {
+		.Pong => true
+		_ => false
+	})
+	t.Assert(match decoded[6] {
+		.Err(msg) => msg == "oops"
+		_ => false
+	})
+
+	// Feed 1 byte at a time into ClientDecoder
+	let cwire = EncodeConnect(ConnectOptions.Default()) + (EncodeSub("s.1", "q1", "1").Ok() ?? "") + (EncodePub("s.1", "", "abc").Ok() ?? "") + (EncodeHPub("s.1", "r", hdrs, "xyz").Ok() ?? "") + (EncodeUnsub("1", .Some(2)).Ok() ?? "") + EncodePing() + EncodePong()
+	var cdec = ClientDecoder.New()
+	let cops: List[ClientOp] = []
+	var j = 0
+	for j < cwire.Len() {
+		cdec.FeedString(cwire.Slice(j, j + 1))
+		for true {
+			match cdec.DecodeNext() {
+				.Ok(.Some(op)) => cops.Push(op)
+				.Ok(.None) => break
+				.Err(e) => {
+					t.Fail("1-byte client decode failed: " + e.ToString())
+					return
+				}
+			}
+		}
+		j += 1
+	}
+	t.Equal(cdec.Buffered(), 0)
+	t.Equal(cops.Len(), 7)
+}
+
+struct ChunkReader {
+	data: String
+	pos: I64
+	step: I64
+}
+
+def ChunkReader: io.Reader {
+	pub fun Read(var self, dst: List[U8], maxBytes: I64) -> I64 ! io.IoError {
+		if self.pos >= self.data.Len() { return .Ok(0) }
+		var n = self.step
+		if maxBytes < n {
+			n = maxBytes
+		}
+		if self.pos + n > self.data.Len() {
+			n = self.data.Len() - self.pos
+		}
+		var i = 0
+		for i < n {
+			dst.Push(self.data.ByteAt(self.pos + i))
+			i += 1
+		}
+		self.pos += n
+		.Ok(n)
+	}
+}
+
+@Test
+fun TestDecoderFromReader(t: ^testing.Test) {
+	var r = ChunkReader{ data: "+OK\r\nPONG\r\nPING\r"; pos: 0; step: 3 }
+	var dec = Decoder.New()
+
+	t.Assert(match dec.DecodeFromReader(var r) {
+
+		.Ok(.Ok) => true
+		_ => false
+	})
+
+	t.Assert(match dec.DecodeFromReader(var r) {
+
+		.Ok(.Pong) => true
+		_ => false
+	})
+
+	// Trailing incomplete frame triggers Incomplete error on EOF
+	t.Assert(match dec.DecodeFromReader(var r) {
+		.Err(e) => e.kind == .Incomplete
+		_ => false
+	})
+}
+
+@Test
+fun TestCodecErrorCases(t: ^testing.Test) {
+	// Invalid encode tokens
+	t.Assert(match EncodePub("bad subject", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("ok", "bad queue", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeUnsub("1", .Some(-1)) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+
+	// Invalid headers
+	var badHdr = Headers.New()
+	badHdr.Add("Bad:Key", "val")
+	t.Assert(match FormatHeaders(badHdr) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	var crlfHdr = Headers.New()
+	crlfHdr.Add("K", "line1\r\nline2")
+	t.Assert(match FormatHeaders(crlfHdr) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match ParseHeaders("HTTP/1.1 200 OK\r\n\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match ParseHeaders("NATS/1.0\r\nMissingColon\r\n\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match ParseHeaders("NATS/1.0\r\nK: V\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+
+	// Malformed server frames
+	t.Assert(match DecodeServerOp("PING\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("PING\rX") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("PING extra\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("UNKNOWN\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO not-json\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("MSG a 1 notanumber\r\n\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("MSG a 1 3\r\nabcXX") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("HMSG a 1 20 10\r\n0123456789\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeAllServerOps("+OK\r\nPIN") {
+		.Err(e) => e.kind == .Incomplete
+		_ => false
+	})
+
+	// Malformed client frames
+	t.Assert(match DecodeClientOp("PUB onlyone\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("HPUB a 20 10\r\n0123456789\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("UNSUB 1 -5\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+}

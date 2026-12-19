@@ -1,0 +1,98 @@
+//! Structured error types for the NATS protocol codec and client.
+
+/// Classification of a NATS codec or client error.
+pub enum ErrorKind {
+	Io
+	Protocol
+	Incomplete
+	Server
+	Closed
+	InvalidArgument
+	Timeout
+	NoResponders
+}
+
+def ErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Io => "io"
+			.Protocol => "protocol"
+			.Incomplete => "incomplete"
+			.Server => "server"
+			.Closed => "closed"
+			.InvalidArgument => "invalid argument"
+			.Timeout => "timeout"
+			.NoResponders => "no responders"
+		}
+	}
+}
+
+/// Structured error returned by NATS protocol codec operations and client methods.
+pub struct NatsError {
+	pub kind: ErrorKind
+	pub message: String
+}
+
+def NatsError {
+	/// Creates a `NatsError` with an explicit `kind` and `message`.
+	pub fun New(kind: ErrorKind, message: String) -> NatsError {
+		NatsError{ kind: kind; message: message }
+	}
+
+	/// Creates an I/O error.
+
+	pub fun Io(message: String) -> NatsError {
+		NatsError{ kind: .Io; message: message }
+	}
+
+	/// Creates a NATS wire protocol error.
+
+	pub fun Protocol(message: String) -> NatsError {
+		NatsError{ kind: .Protocol; message: message }
+	}
+
+	/// Creates an incomplete-frame / unexpected-EOF error.
+
+	pub fun Incomplete(message: String) -> NatsError {
+		NatsError{ kind: .Incomplete; message: message }
+	}
+
+	/// Creates a server `-ERR` error.
+
+	pub fun Server(message: String) -> NatsError {
+		NatsError{ kind: .Server; message: message }
+	}
+
+	/// Creates an error indicating the connection has been closed.
+
+	pub fun Closed(message: String) -> NatsError {
+		NatsError{ kind: .Closed; message: message }
+	}
+
+	/// Creates an invalid-argument error.
+
+	pub fun InvalidArgument(message: String) -> NatsError {
+		NatsError{ kind: .InvalidArgument; message: message }
+	}
+
+	/// Creates a timeout error.
+
+	pub fun Timeout(message: String) -> NatsError {
+		NatsError{ kind: .Timeout; message: message }
+	}
+
+	/// Creates a no-responders error (NATS header status 503).
+
+	pub fun NoResponders(message: String) -> NatsError {
+		NatsError{ kind: .NoResponders; message: message }
+	}
+}
+
+def NatsError: ToString {
+	/// Formats this error with its kind prefix and message.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "nats(" + self.kind.ToString() + ")" }
+		"nats(" + self.kind.ToString() + "): " + self.message
+	}
+}

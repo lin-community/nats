@@ -1,0 +1,731 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.strings
+import std.testing
+
+struct MockSub {
+	sid: String
+	subject: String
+	queueGroup: String
+	remaining: ?I64
+}
+
+fun SubjectMatches(pattern: String, subject: String) -> Bool {
+	if pattern == subject { return true }
+	let pParts = pattern.Split(".")
+	let sParts = subject.Split(".")
+	var i = 0
+	for i < pParts.Len() {
+		let tok = pParts[i]
+		if tok == ">" { return i < sParts.Len() }
+		if i >= sParts.Len() { return false }
+		if tok != "*" && tok != sParts[i] { return false }
+		i += 1
+	}
+	i == sParts.Len()
+}
+
+struct MockNatsServer {
+	requireToken: String
+	verbose: Bool
+	authed: Bool
+	subs: List[MockSub]
+}
+
+def MockNatsServer {
+	fun New(requireToken: String) -> MockNatsServer {
+		MockNatsServer{
+			requireToken: requireToken
+			verbose: false
+			authed: requireToken.Len() == 0
+			subs: []
+		}
+	}
+
+	fun Deliver(var self, subject: String, replyTo: String, headers: ?Headers, payload: String, out: StringBuilder) {
+		let kept: List[MockSub] = []
+		var i = 0
+		for i < self.subs.Len() {
+			var sub = self.subs[i]
+			var remove = false
+			if SubjectMatches(sub.subject, subject) {
+				let msg = Message{
+					subject: subject
+					sid: sub.sid
+					replyTo: replyTo
+					headers: headers
+					payload: payload
+				}
+				let wire = match headers {
+					.Some(_) => EncodeHMsg(msg).Ok() ?? ""
+					.None => EncodeMsg(msg).Ok() ?? ""
+				}
+				out.Append(wire)
+				if let .Some(rem) = sub.remaining {
+					let nextRem = rem - 1
+					if nextRem <= 0 {
+						remove = true
+					} else {
+						sub.remaining = .Some(nextRem)
+					}
+				}
+			}
+			if !remove {
+				kept.Push(sub)
+			}
+			i += 1
+		}
+		self.subs = kept
+	}
+
+	fun HandleOp(var self, op: ClientOp) -> String {
+		let out = StringBuilder.New()
+		match op {
+			.Connect(opts) => {
+				self.verbose = opts.verbose
+				if self.requireToken.Len() > 0 && opts.authToken != self.requireToken {
+					out.Append(EncodeErr("Authorization Violation"))
+					return out.Build()
+				}
+				self.authed = true
+				if self.verbose {
+					out.Append(EncodeOk())
+				}
+			}
+			.Ping => {
+				out.Append(EncodePong())
+			}
+			.Pong => {}
+			.Sub{ subject: subj; queueGroup: qg; sid } => {
+				if !self.authed {
+					out.Append(EncodeErr("Authorization Violation"))
+					return out.Build()
+				}
+				self.subs.Push(MockSub{
+					sid: sid
+					subject: subj
+					queueGroup: qg
+					remaining: .None
+				})
+				if self.verbose {
+					out.Append(EncodeOk())
+				}
+			}
+			.Unsub{ sid; maxMsgs: max } => {
+				let kept: List[MockSub] = []
+				var i = 0
+				for i < self.subs.Len() {
+					var sub = self.subs[i]
+					if sub.sid == sid {
+						match max {
+							.None => {}
+							.Some(n) => {
+								if n > 0 {
+									sub.remaining = .Some(n)
+									kept.Push(sub)
+								}
+							}
+						}
+					} else {
+						kept.Push(sub)
+					}
+					i += 1
+				}
+				self.subs = kept
+				if self.verbose {
+					out.Append(EncodeOk())
+				}
+			}
+			.Pub{ subject: subj; replyTo: reply; payload: body } => {
+				if !self.authed {
+					out.Append(EncodeErr("Authorization Violation"))
+					return out.Build()
+				}
+				if subj == "err.trigger" {
+					out.Append(EncodeErr("Permissions Violation for Publish to \"err.trigger\""))
+					return out.Build()
+				}
+				if self.verbose {
+					out.Append(EncodeOk())
+				}
+				if subj == "ping.trigger" {
+					out.Append(EncodePing())
+					self.Deliver(subj, reply, .None, body, out)
+					return out.Build()
+				}
+				if subj == "svc.echo" && reply.Len() > 0 {
+					self.Deliver(reply, "", .None, "echo:" + body, out)
+					return out.Build()
+				}
+				if subj == "svc.noresp" && reply.Len() > 0 {
+					let noResp = Headers.WithStatus("503", "No Responders")
+					self.Deliver(reply, "", .Some(noResp), "", out)
+					return out.Build()
+				}
+				self.Deliver(subj, reply, .None, body, out)
+			}
+			.HPub{ subject: subj; replyTo: reply; headers: hdrs; payload: body } => {
+				if !self.authed {
+					out.Append(EncodeErr("Authorization Violation"))
+					return out.Build()
+				}
+				if self.verbose {
+					out.Append(EncodeOk())
+				}
+				if subj == "svc.echo" && reply.Len() > 0 {
+					var respHdrs = Headers.New()
+					respHdrs.Add("X-Echo", hdrs.Get("X-Req") ?? "none")
+					self.Deliver(reply, "", .Some(respHdrs), "hecho:" + body, out)
+					return out.Build()
+				}
+				self.Deliver(subj, reply, .Some(hdrs), body, out)
+			}
+		}
+		out.Build()
+	}
+}
+
+fun ServeMockNats(var conn: net.TcpStream, requireToken: String) {
+	defer {
+		conn.Close()
+	}
+	let authStr = if requireToken.Len() > 0 { "true" } else { "false" }
+	let infoJson = "{\"server_id\":\"MOCK_NATS_1\",\"server_name\":\"mock-nats\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"auth_required\":" + authStr + "}"
+	match conn.Send(EncodeInfo(infoJson)) {
+		.Ok(_) => {}
+		.Err(_) => return
+	}
+
+	var srv = MockNatsServer.New(requireToken)
+	var dec = ClientDecoder.New()
+	for true {
+		let chunk = match conn.Recv(4096) {
+			.Ok(s) => s
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 { break }
+		dec.FeedString(chunk)
+		for true {
+			let op = match dec.DecodeNext() {
+				.Ok(.Some(o)) => o
+				.Ok(.None) => break
+				.Err(_) => return
+			}
+			let reply = srv.HandleOp(op)
+			if reply.Len() > 0 {
+				match conn.Send(reply) {
+					.Ok(_) => {}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}
+
+@Test
+fun TestClientHandshakeAndServerInfo(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+	client.SetWriteTimeoutMs(3000)
+
+	let info = client.ServerInfo()
+	t.Equal(info.serverId, "MOCK_NATS_1")
+	t.Equal(info.serverName, "mock-nats")
+	t.Equal(info.version, "2.10.0")
+	t.Assert(info.headers)
+	t.Equal(info.maxPayload, 1048576)
+
+	t.Assert(match client.Flush() {
+
+		.Ok(_) => true
+		_ => false
+	})
+
+	client.Close()
+	t.Assert(client.IsClosed())
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientHandshakeVerboseAndAuth(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		var i = 0
+		for i < 2 {
+			if let .Ok(conn) = listener.Accept() {
+				var c = conn
+				ServeMockNats(var c, "super-secret")
+			}
+			i += 1
+		}
+		true
+	}
+
+	// 1. Wrong token should fail with Server error
+	var badOpts = Options.Default()
+	badOpts.host = "127.0.0.1"
+	badOpts.port = port
+	badOpts.connect.authToken = "wrong-token"
+	badOpts.readTimeoutMs = 3000
+	t.Assert(match Client.ConnectWithOptions(badOpts) {
+		.Err(e) => e.kind == .Server && e.message == "Authorization Violation"
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			false
+		}
+	})
+
+	// 2. Correct token + verbose mode succeeds and handles +OK on PUB/SUB/UNSUB
+	var okOpts = Options.Default()
+	okOpts.host = "127.0.0.1"
+	okOpts.port = port
+	okOpts.connect.authToken = "super-secret"
+	okOpts.connect.verbose = true
+	okOpts.connect.name = "auth-client"
+	okOpts.readTimeoutMs = 3000
+	var client = match Client.ConnectWithOptions(okOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("authenticated connect failed: " + e.ToString())
+			return
+		}
+	}
+	let sub = match client.Subscribe("demo.verbose") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("subscribe failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Assert(match client.Publish("demo.verbose", "ok-payload") {
+		.Ok(_) => true
+		_ => false
+	})
+	let msg = match client.NextMsg() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMsg failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(msg.payload, "ok-payload")
+	t.Assert(match client.Unsubscribe(sub.sid) {
+		.Ok(_) => true
+		_ => false
+	})
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientPublishSubscribeMsgAndHMsg(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+
+	let subA = match client.Subscribe("alpha.*") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("subA failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+
+	let subB = match client.QueueSubscribe("beta.>", "workers") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("subB failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+
+	t.Equal(subB.queueGroup, "workers")
+
+	// Publish plain MSG to alpha.1 and HMSG to beta.job.1
+	t.Assert(match client.PublishRequest("alpha.1", "reply.a", "hello-alpha") {
+		.Ok(_) => true
+		_ => false
+	})
+	var hdrs = Headers.New()
+	hdrs.Add("X-Source", "unit-test")
+	hdrs.Add("X-Step", "1")
+	t.Assert(match client.PublishWithHeaders("beta.job.1", hdrs, "hello-beta") {
+		.Ok(_) => true
+		_ => false
+	})
+
+	// Ask for subB first: subA's message should be buffered in pendingMsgs!
+	let msgB = match client.NextMsgFor(subB.sid) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMsgFor(subB) failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(msgB.subject, "beta.job.1")
+	t.Equal(msgB.payload, "hello-beta")
+	t.Assert(msgB.HasHeaders())
+	t.Equal(msgB.Header("x-source") ?? "", "unit-test")
+	t.Equal(msgB.Header("X-Step") ?? "", "1")
+	t.Equal(client.PendingCount(), 1)
+
+	// Now NextMsg should immediately yield the buffered subA message
+	let msgA = match client.NextMsg() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMsg failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(msgA.subject, "alpha.1")
+	t.Equal(msgA.sid, subA.sid)
+	t.Equal(msgA.replyTo, "reply.a")
+	t.Assert(!msgA.HasHeaders())
+	t.Equal(msgA.payload, "hello-alpha")
+	t.Equal(client.PendingCount(), 0)
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientRequestReplyAndNoResponders(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+
+	// Plain Request / Reply
+	let r1 = match client.Request("svc.echo", "ping-data") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("Request failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(r1.payload, "echo:ping-data")
+
+	// RequestWithHeaders / HMSG Reply
+	var reqHdrs = Headers.New()
+	reqHdrs.Add("X-Req", "trace-77")
+	let r2 = match client.RequestWithHeaders("svc.echo", reqHdrs, "hdr-data") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("RequestWithHeaders failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(r2.payload, "hecho:hdr-data")
+	t.Equal(r2.Header("X-Echo") ?? "", "trace-77")
+
+	// 503 No Responders
+	t.Assert(match client.Request("svc.noresp", "nobody-home") {
+		.Err(e) => e.kind == .NoResponders
+		_ => false
+	})
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientFlushWithInterleavedMsgAndServerPing(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+
+	_ = client.Subscribe("ping.trigger")
+	// Publishing to ping.trigger causes server to send PING + MSG before our Flush PONG!
+	t.Assert(match client.Publish("ping.trigger", "after-ping") {
+		.Ok(_) => true
+		_ => false
+	})
+	t.Assert(match client.Flush() {
+		.Ok(_) => true
+		_ => false
+	})
+
+	// Flush must have buffered the interleaved MSG and replied PONG to server PING
+	t.Equal(client.PendingCount(), 1)
+	let msg = match client.NextMsg() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMsg after Flush failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(msg.payload, "after-ping")
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientUnsubscribeAndAutoUnsub(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+
+	let sub1 = client.Subscribe("once.topic").Ok() ?? Subscription{ sid: ""; subject: ""; queueGroup: "" }
+	let sub2 = client.Subscribe("sentinel.topic").Ok() ?? Subscription{ sid: ""; subject: ""; queueGroup: "" }
+	t.Assert(match client.UnsubscribeAfter(sub1.sid, 1) {
+		.Ok(_) => true
+		_ => false
+	})
+
+	// Publish twice to once.topic, then once to sentinel.topic.
+	// Only the first once.topic message should arrive before sentinel.topic.
+	_ = client.Publish("once.topic", "first")
+	_ = client.Publish("once.topic", "second-dropped")
+	_ = client.Publish("sentinel.topic", "done")
+
+	let m1 = client.NextMsg().Ok() ?? Message.New("", "")
+	t.Equal(m1.subject, "once.topic")
+	t.Equal(m1.payload, "first")
+
+	let m2 = client.NextMsg().Ok() ?? Message.New("", "")
+	t.Equal(m2.subject, "sentinel.topic")
+	t.Equal(m2.payload, "done")
+
+	t.Assert(match client.Unsubscribe(sub2.sid) {
+
+		.Ok(_) => true
+		_ => false
+	})
+
+	t.Assert(match client.Flush() {
+
+		.Ok(_) => true
+		_ => false
+	})
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientServerErrorAndClosedState(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	client.SetReadTimeoutMs(3000)
+
+	// Publishing to err.trigger causes mock server to return -ERR
+	_ = client.Publish("err.trigger", "denied")
+	t.Assert(match client.Flush() {
+		.Err(e) => e.kind == .Server && e.message.Contains("Permissions Violation")
+		_ => false
+	})
+
+	// Close is idempotent and subsequent operations return Closed
+	client.Close()
+	client.Close()
+	t.Assert(client.IsClosed())
+	t.Assert(match client.Publish("a", "b") {
+		.Err(e) => e.kind == .Closed
+		_ => false
+	})
+	t.Assert(match client.Flush() {
+		.Err(e) => e.kind == .Closed
+		_ => false
+	})
+	t.Assert(match client.NextMsg() {
+		.Err(e) => e.kind == .Closed
+		_ => false
+	})
+
+	_ = serverTask.Join()
+}

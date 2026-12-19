@@ -1,0 +1,583 @@
+//! Pure in-memory NATS protocol data structures: headers, server info, connect options,
+//! messages, and server/client protocol operations.
+
+import std.json
+import std.strings
+
+const HEADER_VERSION_PREFIX: String = "NATS/1.0"
+
+/// A single key-value entry in a NATS message header block.
+pub struct HeaderEntry {
+	pub key: String
+	pub value: String
+}
+
+/// NATS message headers (`NATS/1.0\r\nKey: Value\r\n...\r\n\r\n`).
+///
+/// Supports optional status code and description on the version line
+/// (for example `NATS/1.0 503 No Responders`) as well as multi-value headers.
+pub struct Headers {
+	pub status: String
+	pub description: String
+	pub entries: List[HeaderEntry]
+}
+
+def Headers {
+	/// Creates an empty `Headers` container with no status line.
+	pub fun New() -> Headers {
+		Headers{ status: ""; description: ""; entries: [] }
+	}
+
+	/// Creates a `Headers` container with a status code and optional description.
+
+	pub fun WithStatus(status: String, description: String) -> Headers {
+		Headers{ status: status; description: description; entries: [] }
+	}
+
+	/// Appends a header `(key, value)` pair, preserving any existing entries with the same key.
+
+	pub fun Add(var self, key: String, value: String) {
+		self.entries.Push(HeaderEntry{ key: key; value: value })
+	}
+
+	/// Replaces all existing entries matching `key` (case-insensitive) with a single `(key, value)` pair.
+
+	pub fun Set(var self, key: String, value: String) {
+		_ = self.Del(key)
+		self.entries.Push(HeaderEntry{ key: key; value: value })
+	}
+
+	/// Returns the first value matching `key` (case-insensitive), or `.None` if absent.
+
+	pub fun Get(self, key: String) -> ?String {
+		let target = key.ToLower()
+		var i = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key.ToLower() == target {
+				return .Some(self.entries[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all values matching `key` (case-insensitive) in insertion order.
+
+	pub fun GetAll(self, key: String) -> List[String] {
+		let target = key.ToLower()
+		let out: List[String] = []
+		var i = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key.ToLower() == target {
+				out.Push(self.entries[i].value)
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Returns `true` if at least one entry matches `key` (case-insensitive).
+
+	pub fun Has(self, key: String) -> Bool {
+		match self.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Removes all entries matching `key` (case-insensitive). Returns `true` if any were removed.
+
+	pub fun Del(var self, key: String) -> Bool {
+		let target = key.ToLower()
+		let kept: List[HeaderEntry] = []
+		var removed = false
+		var i = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key.ToLower() == target {
+				removed = true
+			} else {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		if removed {
+			self.entries = kept
+		}
+		removed
+	}
+
+	/// Returns the total number of header entries.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` if there are no header entries and no status code.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0 && self.status.Len() == 0
+	}
+
+	/// Formats this header block into the NATS wire format (`NATS/1.0...\r\n...\r\n\r\n`).
+
+	pub fun Encode(self) -> String ! NatsError {
+		FormatHeaders(self)
+	}
+}
+
+fun HasCrOrLf(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\r' || b == b'\n' { return true }
+		i += 1
+	}
+	false
+}
+
+/// Formats `h` into the NATS header wire representation (`NATS/1.0 [status [desc]]\r\n...\r\n\r\n`).
+pub fun FormatHeaders(h: Headers) -> String ! NatsError {
+	if HasCrOrLf(h.status) || HasCrOrLf(h.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR or LF"))
+	}
+	let sb = StringBuilder.New()
+	sb.Append(HEADER_VERSION_PREFIX)
+	if h.status.Len() > 0 {
+		sb.AppendByte(b' ')
+		sb.Append(h.status)
+		if h.description.Len() > 0 {
+			sb.AppendByte(b' ')
+			sb.Append(h.description)
+		}
+	}
+	sb.Append("\r\n")
+	var i = 0
+	for i < h.entries.Len() {
+		let entry = h.entries[i]
+		if entry.key.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("header key must not be empty"))
+		}
+		if HasCrOrLf(entry.key) || HasCrOrLf(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR or LF"))
+		}
+		var k = 0
+		for k < entry.key.Len() {
+			if entry.key.ByteAt(k) == b':' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':'"))
+			}
+			k += 1
+		}
+		sb.Append(entry.key)
+		sb.Append(": ")
+		sb.Append(entry.value)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Parses a NATS header block (`NATS/1.0 [status [desc]]\r\nKey: Value\r\n...\r\n\r\n`).
+pub fun ParseHeaders(raw: String) -> Headers ! NatsError {
+	if raw.Len() < HEADER_VERSION_PREFIX.Len() + 4 {
+		return .Err(NatsError.Protocol("NATS header block too short"))
+	}
+	if raw.Slice(0, HEADER_VERSION_PREFIX.Len()) != HEADER_VERSION_PREFIX {
+		return .Err(NatsError.Protocol("NATS header block must start with NATS/1.0"))
+	}
+	// Find first CRLF terminating the version/status line.
+	var firstEnd = -1
+	var i = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b == b'\r' {
+			if i + 1 >= raw.Len() || raw.ByteAt(i + 1) != b'\n' {
+				return .Err(NatsError.Protocol("expected LF after CR in NATS header line"))
+			}
+			firstEnd = i
+			break
+		}
+		if b == b'\n' {
+			return .Err(NatsError.Protocol("unexpected bare LF in NATS header line"))
+		}
+		i += 1
+	}
+	if firstEnd < 0 {
+		return .Err(NatsError.Protocol("missing CRLF in NATS header version line"))
+	}
+
+	var headers = Headers.New()
+	let restOfVersion = raw.Slice(HEADER_VERSION_PREFIX.Len(), firstEnd).Trim()
+	if restOfVersion.Len() > 0 {
+		var sp = -1
+		var s = 0
+		for s < restOfVersion.Len() {
+			let b = restOfVersion.ByteAt(s)
+			if b == b' ' || b == b'\t' {
+				sp = s
+				break
+			}
+			s += 1
+		}
+		if sp < 0 {
+			headers.status = restOfVersion
+		} else {
+			headers.status = restOfVersion.Slice(0, sp)
+			headers.description = restOfVersion.Slice(sp + 1, restOfVersion.Len()).Trim()
+		}
+	}
+
+	var pos = firstEnd + 2
+	var foundEnd = false
+	for pos < raw.Len() {
+		var lineEnd = -1
+		var j = pos
+		for j < raw.Len() {
+			let b = raw.ByteAt(j)
+			if b == b'\r' {
+				if j + 1 >= raw.Len() || raw.ByteAt(j + 1) != b'\n' {
+					return .Err(NatsError.Protocol("expected LF after CR in NATS header entry"))
+				}
+				lineEnd = j
+				break
+			}
+			if b == b'\n' {
+				return .Err(NatsError.Protocol("unexpected bare LF in NATS header entry"))
+			}
+			j += 1
+		}
+		if lineEnd < 0 {
+			return .Err(NatsError.Protocol("unterminated NATS header line"))
+		}
+		if lineEnd == pos {
+			// Empty line terminates header block.
+			pos = lineEnd + 2
+			foundEnd = true
+			break
+		}
+		let line = raw.Slice(pos, lineEnd)
+		var colon = -1
+		var c = 0
+		for c < line.Len() {
+			if line.ByteAt(c) == b':' {
+				colon = c
+				break
+			}
+			c += 1
+		}
+		if colon <= 0 {
+			return .Err(NatsError.Protocol("invalid NATS header line (missing key:value): " + line))
+		}
+		let key = line.Slice(0, colon).Trim()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+		if key.Len() == 0 { return .Err(NatsError.Protocol("empty NATS header key")) }
+		headers.Add(key, val)
+		pos = lineEnd + 2
+	}
+
+	if !foundEnd {
+		return .Err(NatsError.Protocol("NATS header block missing terminating blank CRLF line"))
+	}
+	if pos != raw.Len() {
+		return .Err(NatsError.Protocol("trailing bytes after NATS header block"))
+	}
+	.Ok(headers)
+}
+
+/// Server metadata advertised in the NATS `INFO {...}` protocol message.
+pub struct ServerInfo {
+	pub serverId: String
+	pub serverName: String
+	pub version: String
+	pub proto: I64
+	pub host: String
+	pub port: I64
+	pub headers: Bool
+	pub maxPayload: I64
+	pub authRequired: Bool
+	pub tlsRequired: Bool
+	pub clientId: I64
+	pub clientIp: String
+	pub nonce: String
+	pub jetstream: Bool
+	pub connectUrls: List[String]
+	pub rawJson: String
+}
+
+fun JsonStrOr(v: ^json.JsonValue, fallback: String) -> String {
+	match *v {
+		.Str(s) => s
+		_ => fallback
+	}
+}
+
+fun JsonIntOr(v: ^json.JsonValue, fallback: I64) -> I64 {
+	match *v {
+		.Int(n) => n
+		_ => fallback
+	}
+}
+
+fun JsonBoolOr(v: ^json.JsonValue, fallback: Bool) -> Bool {
+	match *v {
+		.Bool(b) => b
+		_ => fallback
+	}
+}
+
+fun JsonStrList(v: ^json.JsonValue) -> List[String] {
+	let out: List[String] = []
+	match *v {
+		.Arr(items) => {
+			var i = 0
+			for i < items.Len() {
+				if let .Str(s) = *items[i] {
+					out.Push(s)
+				}
+				i += 1
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+def ServerInfo {
+	/// Creates an empty `ServerInfo` with default values.
+	pub fun Empty() -> ServerInfo {
+		ServerInfo{
+			serverId: ""
+			serverName: ""
+			version: ""
+			proto: 0
+			host: ""
+			port: 0
+			headers: false
+			maxPayload: 1048576
+			authRequired: false
+			tlsRequired: false
+			clientId: 0
+			clientIp: ""
+			nonce: ""
+			jetstream: false
+			connectUrls: []
+			rawJson: "{}"
+		}
+	}
+
+	/// Parses a NATS `INFO` JSON object payload into `ServerInfo`.
+
+	pub fun ParseJson(raw: String) -> ServerInfo ! NatsError {
+		let trimmed = raw.Trim()
+		if trimmed.Len() < 2 || trimmed.ByteAt(0) != b'{' || trimmed.ByteAt(trimmed.Len() - 1) != b'}' {
+			return .Err(NatsError.Protocol("INFO payload must be a JSON object"))
+		}
+		let doc = json.JsonValue.Parse(trimmed)
+		match *doc {
+			.Obj(_) => {}
+			_ => return .Err(NatsError.Protocol("failed to parse INFO JSON object"))
+		}
+		.Ok(ServerInfo{
+			serverId: JsonStrOr(doc.Get("server_id"), "")
+			serverName: JsonStrOr(doc.Get("server_name"), "")
+			version: JsonStrOr(doc.Get("version"), "")
+			proto: JsonIntOr(doc.Get("proto"), 0)
+			host: JsonStrOr(doc.Get("host"), "")
+			port: JsonIntOr(doc.Get("port"), 0)
+			headers: JsonBoolOr(doc.Get("headers"), false)
+			maxPayload: JsonIntOr(doc.Get("max_payload"), 1048576)
+			authRequired: JsonBoolOr(doc.Get("auth_required"), false)
+			tlsRequired: JsonBoolOr(doc.Get("tls_required"), false)
+			clientId: JsonIntOr(doc.Get("client_id"), 0)
+			clientIp: JsonStrOr(doc.Get("client_ip"), "")
+			nonce: JsonStrOr(doc.Get("nonce"), "")
+			jetstream: JsonBoolOr(doc.Get("jetstream"), false)
+			connectUrls: JsonStrList(doc.Get("connect_urls"))
+			rawJson: trimmed
+		})
+	}
+}
+
+/// Client handshake options serialized in `CONNECT {...}\r\n`.
+pub struct ConnectOptions {
+	pub verbose: Bool
+	pub pedantic: Bool
+	pub tlsRequired: Bool
+	pub authToken: String
+	pub user: String
+	pub pass: String
+	pub name: String
+	pub lang: String
+	pub version: String
+	pub protocol: I64
+	pub echo: Bool
+	pub headers: Bool
+	pub noResponders: Bool
+}
+
+def ConnectOptions {
+	/// Returns default NATS `CONNECT` options (`lang: "lin"`, `version: "0.1.0"`,
+	/// `protocol: 1`, `headers: true`, `noResponders: true`, `echo: true`).
+	pub fun Default() -> ConnectOptions {
+		ConnectOptions{
+			verbose: false
+			pedantic: false
+			tlsRequired: false
+			authToken: ""
+			user: ""
+			pass: ""
+			name: ""
+			lang: "lin"
+			version: "0.1.0"
+			protocol: 1
+			echo: true
+			headers: true
+			noResponders: true
+		}
+	}
+
+	/// Serializes these options into a compact JSON object for `CONNECT`.
+
+	pub fun ToJson(self) -> String {
+		let entries: List[json.JsonEntry] = [json.JsonEntry{ key: "verbose"; val: box json.JsonValue.Bool(self.verbose) }, json.JsonEntry{ key: "pedantic"; val: box json.JsonValue.Bool(self.pedantic) }, json.JsonEntry{ key: "tls_required"; val: box json.JsonValue.Bool(self.tlsRequired) }]
+		if self.authToken.Len() > 0 {
+			entries.Push(json.JsonEntry{ key: "auth_token"; val: box json.JsonValue.Str(self.authToken) })
+		}
+		if self.user.Len() > 0 {
+			entries.Push(json.JsonEntry{ key: "user"; val: box json.JsonValue.Str(self.user) })
+		}
+		if self.pass.Len() > 0 {
+			entries.Push(json.JsonEntry{ key: "pass"; val: box json.JsonValue.Str(self.pass) })
+		}
+		if self.name.Len() > 0 {
+			entries.Push(json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(self.name) })
+		}
+		entries.Push(json.JsonEntry{ key: "lang"; val: box json.JsonValue.Str(self.lang) })
+		entries.Push(json.JsonEntry{ key: "version"; val: box json.JsonValue.Str(self.version) })
+		entries.Push(json.JsonEntry{ key: "protocol"; val: box json.JsonValue.Int(self.protocol) })
+		entries.Push(json.JsonEntry{ key: "echo"; val: box json.JsonValue.Bool(self.echo) })
+		entries.Push(json.JsonEntry{ key: "headers"; val: box json.JsonValue.Bool(self.headers) })
+		entries.Push(json.JsonEntry{
+			key: "no_responders"
+			val: box json.JsonValue.Bool(self.noResponders)
+		})
+		let obj = json.JsonValue.Obj(entries)
+		obj.Stringify()
+	}
+
+	/// Parses a `CONNECT` JSON object payload into `ConnectOptions`.
+
+	pub fun ParseJson(raw: String) -> ConnectOptions ! NatsError {
+		let trimmed = raw.Trim()
+		if trimmed.Len() < 2 || trimmed.ByteAt(0) != b'{' || trimmed.ByteAt(trimmed.Len() - 1) != b'}' {
+			return .Err(NatsError.Protocol("CONNECT payload must be a JSON object"))
+		}
+		let doc = json.JsonValue.Parse(trimmed)
+		match *doc {
+			.Obj(_) => {}
+			_ => return .Err(NatsError.Protocol("failed to parse CONNECT JSON object"))
+		}
+		.Ok(ConnectOptions{
+			verbose: JsonBoolOr(doc.Get("verbose"), false)
+			pedantic: JsonBoolOr(doc.Get("pedantic"), false)
+			tlsRequired: JsonBoolOr(doc.Get("tls_required"), false)
+			authToken: JsonStrOr(doc.Get("auth_token"), "")
+			user: JsonStrOr(doc.Get("user"), "")
+			pass: JsonStrOr(doc.Get("pass"), "")
+			name: JsonStrOr(doc.Get("name"), "")
+			lang: JsonStrOr(doc.Get("lang"), "")
+			version: JsonStrOr(doc.Get("version"), "")
+			protocol: JsonIntOr(doc.Get("protocol"), 0)
+			echo: JsonBoolOr(doc.Get("echo"), true)
+			headers: JsonBoolOr(doc.Get("headers"), false)
+			noResponders: JsonBoolOr(doc.Get("no_responders"), false)
+		})
+	}
+}
+
+/// A NATS message delivered by the server (`MSG` / `HMSG`) or constructed for publishing.
+pub struct Message {
+	pub subject: String
+	pub sid: String
+	pub replyTo: String
+	pub headers: ?Headers
+	pub payload: String
+}
+
+def Message {
+	/// Creates a plain message with no headers and no reply-to subject.
+	pub fun New(subject: String, payload: String) -> Message {
+		Message{
+			subject: subject
+			sid: ""
+			replyTo: ""
+			headers: .None
+			payload: payload
+		}
+	}
+
+	/// Returns `true` if this message carries NATS headers.
+
+	pub fun HasHeaders(self) -> Bool {
+		match self.headers {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Looks up a header value by case-insensitive key, or `.None` if absent.
+
+	pub fun Header(self, key: String) -> ?String {
+		match self.headers {
+			.Some(h) => h.Get(key)
+			.None => .None
+		}
+	}
+
+	/// Returns the NATS header status code (e.g. `"503"`), or `""` if none.
+
+	pub fun Status(self) -> String {
+		match self.headers {
+			.Some(h) => h.status
+			.None => ""
+		}
+	}
+}
+
+/// Server-to-client NATS protocol frame.
+pub enum ServerOp {
+	Info(ServerInfo)
+	Msg(Message)
+	HMsg(Message)
+	Ping
+	Pong
+	Ok
+	Err(String)
+}
+
+/// Client-to-server NATS protocol frame.
+pub enum ClientOp {
+	Connect(ConnectOptions)
+	Pub {
+		subject: String
+		replyTo: String
+		payload: String
+	}
+	HPub {
+		subject: String
+		replyTo: String
+		headers: Headers
+		payload: String
+	}
+	Sub {
+		subject: String
+		queueGroup: String
+		sid: String
+	}
+	Unsub {
+		sid: String
+		maxMsgs: ?I64
+	}
+	Ping
+	Pong
+}
