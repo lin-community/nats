@@ -27,7 +27,7 @@ Add `lin-community/nats` to your `lin.toml` / 在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-"lin-community/nats" = "^0.1.0"
+"lin-community/nats" = "^0.1.1"
 ```
 
 Then fetch and build / 拉取并构建：
