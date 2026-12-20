@@ -99,6 +99,12 @@ pub fun ParseChunks() {
 
 ---
 
+## Limitations / 限制
+
+- **No TLS upgrade / 不支持 TLS 升级**: the client always connects over plain TCP. Even when the server advertises `tls_required: true` in `INFO` or `ConnectOptions.tlsRequired` is set, `Client.ConnectWithOptions` does not perform the NATS TLS handshake; use a TLS-terminating proxy/tunnel or a separate `std.tls` transport when TLS is required.
+- **Receive safety limits / 接收安全上限**: control lines are capped at 4096 bytes, header blocks at 65536 bytes, and payloads at 64 MiB. Frames exceeding these limits fail with `NatsError.kind == .Protocol`.
+- **Strict subject validation / 严格 subject 校验**: encoding rejects empty tokens, control/whitespace bytes, and wildcards in publish/reply subjects (`SUB` allows whole-token `*` and a final `>` only).
+
 ## Development / 开发与测试
 
 ```bash

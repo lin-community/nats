@@ -238,7 +238,6 @@ fun TestClientHandshakeAndServerInfo(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -247,7 +246,6 @@ fun TestClientHandshakeAndServerInfo(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -266,7 +264,6 @@ fun TestClientHandshakeAndServerInfo(t: ^testing.Test) {
 	t.Equal(info.maxPayload, 1048576)
 
 	t.Assert(match client.Flush() {
-
 		.Ok(_) => true
 		_ => false
 	})
@@ -291,7 +288,6 @@ fun TestClientHandshakeVerboseAndAuth(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		var i = 0
 		for i < 2 {
 			if let .Ok(conn) = listener.Accept() {
@@ -378,7 +374,6 @@ fun TestClientPublishSubscribeMsgAndHMsg(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -387,7 +382,6 @@ fun TestClientPublishSubscribeMsgAndHMsg(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -398,7 +392,6 @@ fun TestClientPublishSubscribeMsgAndHMsg(t: ^testing.Test) {
 	client.SetReadTimeoutMs(3000)
 
 	let subA = match client.Subscribe("alpha.*") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("subA failed: " + e.ToString())
@@ -408,7 +401,6 @@ fun TestClientPublishSubscribeMsgAndHMsg(t: ^testing.Test) {
 	}
 
 	let subB = match client.QueueSubscribe("beta.>", "workers") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("subB failed: " + e.ToString())
@@ -483,7 +475,6 @@ fun TestClientRequestReplyAndNoResponders(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -492,7 +483,6 @@ fun TestClientRequestReplyAndNoResponders(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -552,7 +542,6 @@ fun TestClientFlushWithInterleavedMsgAndServerPing(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -561,7 +550,6 @@ fun TestClientFlushWithInterleavedMsgAndServerPing(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -613,7 +601,6 @@ fun TestClientUnsubscribeAndAutoUnsub(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -622,7 +609,6 @@ fun TestClientUnsubscribeAndAutoUnsub(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -654,13 +640,11 @@ fun TestClientUnsubscribeAndAutoUnsub(t: ^testing.Test) {
 	t.Equal(m2.payload, "done")
 
 	t.Assert(match client.Unsubscribe(sub2.sid) {
-
 		.Ok(_) => true
 		_ => false
 	})
 
 	t.Assert(match client.Flush() {
-
 		.Ok(_) => true
 		_ => false
 	})
@@ -684,7 +668,6 @@ fun TestClientServerErrorAndClosedState(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockNats(var c, "")
@@ -693,7 +676,6 @@ fun TestClientServerErrorAndClosedState(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())

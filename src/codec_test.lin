@@ -425,13 +425,11 @@ fun TestDecoderFromReader(t: ^testing.Test) {
 	var dec = Decoder.New()
 
 	t.Assert(match dec.DecodeFromReader(var r) {
-
 		.Ok(.Ok) => true
 		_ => false
 	})
 
 	t.Assert(match dec.DecodeFromReader(var r) {
-
 		.Ok(.Pong) => true
 		_ => false
 	})
@@ -496,6 +494,22 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		.Err(e) => e.kind == .InvalidArgument
 		_ => false
 	})
+	t.Assert(match EncodePub("foo\x01bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo\x7Fbar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.bar", "bad.reply*", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeMsg(Message.New("foo.*", "x")) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
 
 	// SUB allows valid wildcards only as whole tokens (<'>' must be last)
 	t.Assert(match EncodeSub("foo.*", "", "1") {
@@ -516,6 +530,26 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 	})
 	t.Assert(match EncodeSub("foo..bar", "", "1") {
 		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub(".foo", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.*bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.bar*", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("*", "", "1") {
+		.Ok(w) => w == "SUB * 1\r\n"
 		_ => false
 	})
 	t.Assert(match EncodeSub("foo", "bad\r\nqueue", "1") {
@@ -556,6 +590,16 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		.Ok(.Info(info)) => info.serverId == "ok" && info.proto == 1
 		_ => false
 	})
+	// Nested containers within the depth limit are accepted; excessive nesting is rejected.
+	t.Assert(match DecodeServerOp("INFO {\"a\":[{\"b\":[1,2]}]}\r\n") {
+		.Ok(.Info(_)) => true
+		_ => false
+	})
+	let deepJson = "{\"a\":" + "[".Repeat(80) + "0" + "]".Repeat(80) + "}"
+	t.Assert(match DecodeServerOp("INFO " + deepJson + "\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
 
 	// Control line and header block limits
 	let bigLine = "PING " + "A".Repeat(5000) + "\r\n"
@@ -574,6 +618,29 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 	// ParseHeaders directly rejects oversized header blocks.
 	let oversizedHdr = "NATS/1.0\r\nK: " + "V".Repeat(70000) + "\r\n\r\n"
 	t.Assert(match ParseHeaders(oversizedHdr) {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// Exact control-line boundary (4096 accepted, 4097 rejected).
+	let maxLine = "-ERR " + "A".Repeat(4096 - 5)
+	t.Assert(maxLine.Len() == 4096)
+	t.Assert(match DecodeServerOp(maxLine + "\r\n") {
+		.Ok(.Err(_)) => true
+		_ => false
+	})
+	t.Assert(match DecodeServerOp(maxLine + "A\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// Oversized control line is rejected even before CRLF arrives (chunked stream).
+	var chunkDec = Decoder.New()
+	chunkDec.FeedString("PING " + "A".Repeat(3000))
+	t.Assert(match chunkDec.DecodeNext() {
+		.Ok(.None) => true
+		_ => false
+	})
+	chunkDec.FeedString("A".Repeat(2000))
+	t.Assert(match chunkDec.DecodeNext() {
 		.Err(e) => e.kind == .Protocol
 		_ => false
 	})

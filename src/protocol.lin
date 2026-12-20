@@ -5,10 +5,12 @@ import std.json
 import std.strings
 
 const HEADER_VERSION_PREFIX: String = "NATS/1.0"
+const MAX_JSON_DEPTH: I64 = 64
 
 struct StrictJsonScanner {
 	src: String
 	pos: I64
+	depth: I64
 }
 
 def StrictJsonScanner {
@@ -183,8 +185,13 @@ def StrictJsonScanner {
 		self.SkipWs()
 		if self.pos >= self.src.Len() { return false }
 		let b = self.src.ByteAt(self.pos)
-		if b == b'{' { return self.ParseObject() }
-		if b == b'[' { return self.ParseArray() }
+		if b == b'{' || b == b'[' {
+			if self.depth >= MAX_JSON_DEPTH { return false }
+			self.depth += 1
+			let ok = if b == b'{' { self.ParseObject() } else { self.ParseArray() }
+			self.depth -= 1
+			return ok
+		}
 		if b == b'"' { return self.ParseString() }
 		if b == b't' { return self.ExpectLiteral("true") }
 		if b == b'f' { return self.ExpectLiteral("false") }
@@ -195,7 +202,7 @@ def StrictJsonScanner {
 }
 
 fun IsStrictJsonObject(raw: String) -> Bool {
-	var sc = StrictJsonScanner{ src: raw; pos: 0 }
+	var sc = StrictJsonScanner{ src: raw; pos: 0; depth: 0 }
 	sc.SkipWs()
 	if sc.pos >= raw.Len() || raw.ByteAt(sc.pos) != b'{' { return false }
 	if !sc.ParseValue() { return false }
