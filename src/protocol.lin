@@ -6,6 +6,203 @@ import std.strings
 
 const HEADER_VERSION_PREFIX: String = "NATS/1.0"
 
+struct StrictJsonScanner {
+	src: String
+	pos: I64
+}
+
+def StrictJsonScanner {
+	fun SkipWs(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun ParseString(var self) -> Bool {
+		self.pos += 1
+		let n = self.src.Len()
+		for self.pos < n {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'"' {
+				self.pos += 1
+				return true
+			}
+			if b < 0x20 as U8 { return false }
+			if b == b'\\' {
+				self.pos += 1
+				if self.pos >= n { return false }
+				let e = self.src.ByteAt(self.pos)
+				if e == b'"' || e == b'\\' || e == b'/' || e == b'b' || e == b'f' || e == b'n' || e == b'r' || e == b't' {
+					self.pos += 1
+					continue
+				}
+				if e == b'u' {
+					self.pos += 1
+					var k = 0
+					for k < 4 {
+						if self.pos >= n { return false }
+						let h = self.src.ByteAt(self.pos)
+						let isHex = h >= b'0' && h <= b'9' || h >= b'a' && h <= b'f' || h >= b'A' && h <= b'F'
+						if !isHex { return false }
+						self.pos += 1
+						k += 1
+					}
+					continue
+				}
+				return false
+			}
+			self.pos += 1
+		}
+		false
+	}
+
+	fun ParseNumber(var self) -> Bool {
+		let n = self.src.Len()
+		if self.pos < n && self.src.ByteAt(self.pos) == b'-' {
+			self.pos += 1
+		}
+		if self.pos >= n { return false }
+		let first = self.src.ByteAt(self.pos)
+		if first == b'0' {
+			self.pos += 1
+			if self.pos < n {
+				let nxt = self.src.ByteAt(self.pos)
+				if nxt >= b'0' && nxt <= b'9' { return false }
+			}
+		} else if first >= b'1' && first <= b'9' {
+			self.pos += 1
+			for self.pos < n {
+				let b = self.src.ByteAt(self.pos)
+				if b < b'0' || b > b'9' { break }
+				self.pos += 1
+			}
+		} else {
+			return false
+		}
+		if self.pos < n && self.src.ByteAt(self.pos) == b'.' {
+			self.pos += 1
+			if self.pos >= n || self.src.ByteAt(self.pos) < b'0' || self.src.ByteAt(self.pos) > b'9' {
+				return false
+			}
+			for self.pos < n {
+				let b = self.src.ByteAt(self.pos)
+				if b < b'0' || b > b'9' { break }
+				self.pos += 1
+			}
+		}
+		if self.pos < n && (self.src.ByteAt(self.pos) == b'e' || self.src.ByteAt(self.pos) == b'E') {
+			self.pos += 1
+			if self.pos < n && (self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
+				self.pos += 1
+			}
+			if self.pos >= n || self.src.ByteAt(self.pos) < b'0' || self.src.ByteAt(self.pos) > b'9' {
+				return false
+			}
+			for self.pos < n {
+				let b = self.src.ByteAt(self.pos)
+				if b < b'0' || b > b'9' { break }
+				self.pos += 1
+			}
+		}
+		true
+	}
+
+	fun ExpectLiteral(var self, lit: String) -> Bool {
+		let n = lit.Len()
+		if self.pos + n > self.src.Len() { return false }
+		if self.src.Slice(self.pos, self.pos + n) != lit { return false }
+		self.pos += n
+		true
+	}
+
+	fun ParseObject(var self) -> Bool {
+		self.pos += 1
+		self.SkipWs()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
+			self.pos += 1
+			return true
+		}
+		for true {
+			self.SkipWs()
+			if self.pos >= self.src.Len() { return false }
+			if self.src.ByteAt(self.pos) != b'"' { return false }
+			if !self.ParseString() { return false }
+			self.SkipWs()
+			if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b':' {
+				return false
+			}
+			self.pos += 1
+			if !self.ParseValue() { return false }
+			self.SkipWs()
+			if self.pos >= self.src.Len() { return false }
+			let b = self.src.ByteAt(self.pos)
+			if b == b',' {
+				self.pos += 1
+				continue
+			}
+			if b == b'}' {
+				self.pos += 1
+				return true
+			}
+			return false
+		}
+		false
+	}
+
+	fun ParseArray(var self) -> Bool {
+		self.pos += 1
+		self.SkipWs()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b']' {
+			self.pos += 1
+			return true
+		}
+		for true {
+			if !self.ParseValue() { return false }
+			self.SkipWs()
+			if self.pos >= self.src.Len() { return false }
+			let b = self.src.ByteAt(self.pos)
+			if b == b',' {
+				self.pos += 1
+				continue
+			}
+			if b == b']' {
+				self.pos += 1
+				return true
+			}
+			return false
+		}
+		false
+	}
+
+	fun ParseValue(var self) -> Bool {
+		self.SkipWs()
+		if self.pos >= self.src.Len() { return false }
+		let b = self.src.ByteAt(self.pos)
+		if b == b'{' { return self.ParseObject() }
+		if b == b'[' { return self.ParseArray() }
+		if b == b'"' { return self.ParseString() }
+		if b == b't' { return self.ExpectLiteral("true") }
+		if b == b'f' { return self.ExpectLiteral("false") }
+		if b == b'n' { return self.ExpectLiteral("null") }
+		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNumber() }
+		false
+	}
+}
+
+fun IsStrictJsonObject(raw: String) -> Bool {
+	var sc = StrictJsonScanner{ src: raw; pos: 0 }
+	sc.SkipWs()
+	if sc.pos >= raw.Len() || raw.ByteAt(sc.pos) != b'{' { return false }
+	if !sc.ParseValue() { return false }
+	sc.SkipWs()
+	sc.pos == raw.Len()
+}
+
 /// A single key-value entry in a NATS message header block.
 pub struct HeaderEntry {
 	pub key: String
@@ -179,6 +376,9 @@ pub fun FormatHeaders(h: Headers) -> String ! NatsError {
 
 /// Parses a NATS header block (`NATS/1.0 [status [desc]]\r\nKey: Value\r\n...\r\n\r\n`).
 pub fun ParseHeaders(raw: String) -> Headers ! NatsError {
+	if raw.Len() > MAX_HEADER_BYTES {
+		return .Err(NatsError.Protocol("NATS header block exceeds maximum length"))
+	}
 	if raw.Len() < HEADER_VERSION_PREFIX.Len() + 4 {
 		return .Err(NatsError.Protocol("NATS header block too short"))
 	}
@@ -372,6 +572,9 @@ def ServerInfo {
 		if trimmed.Len() < 2 || trimmed.ByteAt(0) != b'{' || trimmed.ByteAt(trimmed.Len() - 1) != b'}' {
 			return .Err(NatsError.Protocol("INFO payload must be a JSON object"))
 		}
+		if !IsStrictJsonObject(trimmed) {
+			return .Err(NatsError.Protocol("INFO payload is not valid JSON"))
+		}
 		let doc = json.JsonValue.Parse(trimmed)
 		match *doc {
 			.Obj(_) => {}
@@ -471,6 +674,9 @@ def ConnectOptions {
 		let trimmed = raw.Trim()
 		if trimmed.Len() < 2 || trimmed.ByteAt(0) != b'{' || trimmed.ByteAt(trimmed.Len() - 1) != b'}' {
 			return .Err(NatsError.Protocol("CONNECT payload must be a JSON object"))
+		}
+		if !IsStrictJsonObject(trimmed) {
+			return .Err(NatsError.Protocol("CONNECT payload is not valid JSON"))
 		}
 		let doc = json.JsonValue.Parse(trimmed)
 		match *doc {

@@ -8,22 +8,55 @@ import std.io
 import std.strings
 
 const MAX_PAYLOAD_BYTES: I64 = 67108864 // 64 MiB safety limit
+const MAX_CONTROL_LINE_BYTES: I64 = 4096
+const MAX_HEADER_BYTES: I64 = 65536
 const DEFAULT_READ_CHUNK: I64 = 4096
+
+fun IsControlOrSpace(b: U8) -> Bool {
+	b <= 0x20 as U8 || b == 0x7F as U8
+}
 
 fun IsValidToken(s: String) -> Bool {
 	if s.Len() == 0 { return false }
 	var i = 0
 	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' { return false }
+		if IsControlOrSpace(s.ByteAt(i)) { return false }
 		i += 1
 	}
 	true
 }
 
+/// Validates a NATS subject (dot-separated non-empty tokens, no control/whitespace).
+/// Wildcards `*` and `>` (as whole tokens, `>` only last) are allowed only when `allowWildcards` is true.
+fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
+	if s.Len() == 0 { return false }
+	var tokenLen = 0
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'.' {
+			if tokenLen == 0 { return false }
+			tokenLen = 0
+			i += 1
+			continue
+		}
+		if IsControlOrSpace(b) { return false }
+		if b == b'*' || b == b'>' {
+			if !allowWildcards { return false }
+			// Wildcard must occupy an entire token (next byte is '.' or end, previous tokenLen is 0).
+			if tokenLen != 0 { return false }
+			if i + 1 < s.Len() && s.ByteAt(i + 1) != b'.' { return false }
+			if b == b'>' && i + 1 < s.Len() { return false }
+		}
+		tokenLen += 1
+		i += 1
+	}
+	tokenLen > 0
+}
+
 fun ValidateToken(name: String, value: String) -> Unit ! NatsError {
 	if !IsValidToken(value) {
-		return .Err(NatsError.InvalidArgument(name + " must be non-empty and contain no whitespace"))
+		return .Err(NatsError.InvalidArgument(name + " must be non-empty and contain no whitespace or control bytes"))
 	}
 	.Ok(.())
 }
@@ -31,6 +64,25 @@ fun ValidateToken(name: String, value: String) -> Unit ! NatsError {
 fun ValidateOptionalToken(name: String, value: String) -> Unit ! NatsError {
 	if value.Len() == 0 { return .Ok(.()) }
 	ValidateToken(name, value)
+}
+
+fun ValidateSubject(name: String, value: String, allowWildcards: Bool) -> Unit ! NatsError {
+	if !IsValidSubject(value, allowWildcards) {
+		return .Err(NatsError.InvalidArgument(name + " is not a valid NATS subject"))
+	}
+	.Ok(.())
+}
+
+fun ValidateOptionalSubject(name: String, value: String) -> Unit ! NatsError {
+	if value.Len() == 0 { return .Ok(.()) }
+	ValidateSubject(name, value, false)
+}
+
+fun ValidateQueueGroup(value: String) -> Unit ! NatsError {
+	if !IsValidToken(value) {
+		return .Err(NatsError.InvalidArgument("queueGroup must be non-empty and contain no whitespace or control bytes"))
+	}
+	.Ok(.())
 }
 
 fun ParseStrictNonNegI64(s: String) -> ?I64 {
@@ -98,8 +150,8 @@ pub fun EncodeConnect(opts: ConnectOptions) -> String {
 
 /// Encodes `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n`.
 pub fun EncodePub(subject: String, replyTo: String, payload: String) -> String ! NatsError {
-	try ValidateToken("subject", subject)
-	try ValidateOptionalToken("replyTo", replyTo)
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
 	let sb = StringBuilder.New()
 	sb.Append("PUB ")
 	sb.Append(subject)
@@ -117,8 +169,8 @@ pub fun EncodePub(subject: String, replyTo: String, payload: String) -> String !
 
 /// Encodes `HPUB <subject> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`.
 pub fun EncodeHPub(subject: String, replyTo: String, headers: Headers, payload: String) -> String ! NatsError {
-	try ValidateToken("subject", subject)
-	try ValidateOptionalToken("replyTo", replyTo)
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
 	let hdrWire = try FormatHeaders(headers)
 	let totalLen = hdrWire.Len() + payload.Len()
 	let sb = StringBuilder.New()
@@ -141,8 +193,10 @@ pub fun EncodeHPub(subject: String, replyTo: String, headers: Headers, payload: 
 
 /// Encodes `SUB <subject> [queue group] <sid>\r\n`.
 pub fun EncodeSub(subject: String, queueGroup: String, sid: String) -> String ! NatsError {
-	try ValidateToken("subject", subject)
-	try ValidateOptionalToken("queueGroup", queueGroup)
+	try ValidateSubject("subject", subject, true)
+	if queueGroup.Len() > 0 {
+		try ValidateQueueGroup(queueGroup)
+	}
 	try ValidateToken("sid", sid)
 	let sb = StringBuilder.New()
 	sb.Append("SUB ")
@@ -206,9 +260,9 @@ pub fun EncodeInfo(jsonPayload: String) -> String {
 
 /// Encodes `MSG <subject> <sid> [reply-to] <#bytes>\r\n<payload>\r\n`.
 pub fun EncodeMsg(msg: Message) -> String ! NatsError {
-	try ValidateToken("subject", msg.subject)
+	try ValidateSubject("subject", msg.subject, false)
 	try ValidateToken("sid", msg.sid)
-	try ValidateOptionalToken("replyTo", msg.replyTo)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
 	let sb = StringBuilder.New()
 	sb.Append("MSG ")
 	sb.Append(msg.subject)
@@ -228,9 +282,9 @@ pub fun EncodeMsg(msg: Message) -> String ! NatsError {
 
 /// Encodes `HMSG <subject> <sid> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`.
 pub fun EncodeHMsg(msg: Message) -> String ! NatsError {
-	try ValidateToken("subject", msg.subject)
+	try ValidateSubject("subject", msg.subject, false)
 	try ValidateToken("sid", msg.sid)
-	try ValidateOptionalToken("replyTo", msg.replyTo)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
 	let hdrs = msg.headers ?? Headers.New()
 	let hdrWire = try FormatHeaders(hdrs)
 	let totalLen = hdrWire.Len() + msg.payload.Len()
@@ -360,6 +414,9 @@ def FrameBuffer {
 		for i < total {
 			let b = self.buf[i]
 			if b == b'\r' {
+				if i - self.pos > MAX_CONTROL_LINE_BYTES {
+					return .Err(NatsError.Protocol("NATS control line exceeds maximum length"))
+				}
 				if i + 1 >= total { return .Ok(.None) }
 				if self.buf[i + 1] != b'\n' {
 					return .Err(NatsError.Protocol("expected LF after CR in NATS control line"))
@@ -372,6 +429,9 @@ def FrameBuffer {
 				return .Err(NatsError.Protocol("unexpected bare LF without CR in NATS control line"))
 			}
 			i += 1
+		}
+		if total - self.pos > MAX_CONTROL_LINE_BYTES {
+			return .Err(NatsError.Protocol("NATS control line exceeds maximum length"))
 		}
 		.Ok(.None)
 	}
@@ -584,6 +644,9 @@ def Decoder {
 		if totalLen > MAX_PAYLOAD_BYTES {
 			return .Err(NatsError.Protocol("HMSG total length exceeds limit: " + totalLenStr))
 		}
+		if hdrLen > MAX_HEADER_BYTES {
+			return .Err(NatsError.Protocol("HMSG header length exceeds limit: " + hdrLenStr))
+		}
 		if hdrLen > totalLen {
 			return .Err(NatsError.Protocol("HMSG header length exceeds total length"))
 		}
@@ -773,6 +836,9 @@ def ClientDecoder {
 		}
 		if totalLen > MAX_PAYLOAD_BYTES {
 			return .Err(NatsError.Protocol("HPUB total length exceeds limit: " + totalLenStr))
+		}
+		if hdrLen > MAX_HEADER_BYTES {
+			return .Err(NatsError.Protocol("HPUB header length exceeds limit: " + hdrLenStr))
 		}
 		if hdrLen > totalLen {
 			return .Err(NatsError.Protocol("HPUB header length exceeds total length"))

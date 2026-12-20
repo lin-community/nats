@@ -23,6 +23,7 @@ jobs:
           set -euo pipefail
           LIN_NO_MODIFY_PATH=1 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
 
       - name: Install Lin (Windows)
         if: runner.os == 'Windows'
@@ -31,6 +32,7 @@ jobs:
           $env:LIN_NO_MODIFY_PATH = "1"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
+          Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
 
       - name: Format check
         run: lin fmt --check .

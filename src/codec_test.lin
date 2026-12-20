@@ -463,6 +463,121 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		_ => false
 	})
 
+	// Strict subject / token validation
+	t.Assert(match EncodePub("foo..bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub(".foo", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.*", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.>", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo\0bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.bar", "bad reply", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeHPub("foo.*", "", Headers.New(), "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+
+	// SUB allows valid wildcards only as whole tokens (<'>' must be last)
+	t.Assert(match EncodeSub("foo.*", "", "1") {
+		.Ok(w) => w == "SUB foo.* 1\r\n"
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.>", "", "1") {
+		.Ok(w) => w == "SUB foo.> 1\r\n"
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.>.bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo*", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo..bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo", "bad\r\nqueue", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeUnsub("1\r\n", .None) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+
+	// Strict INFO / CONNECT JSON validation
+	t.Assert(match DecodeServerOp("INFO {garbage}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":01}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":1,}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":\"\\uZZZZ\"}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":1} trailing}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("CONNECT {bad}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"server_id\":\"ok\",\"proto\":1}\r\n") {
+		.Ok(.Info(info)) => info.serverId == "ok" && info.proto == 1
+		_ => false
+	})
+
+	// Control line and header block limits
+	let bigLine = "PING " + "A".Repeat(5000) + "\r\n"
+	t.Assert(match DecodeServerOp(bigLine) {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("HMSG a 1 70000 70000\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("HPUB a 70000 70000\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// ParseHeaders directly rejects oversized header blocks.
+	let oversizedHdr = "NATS/1.0\r\nK: " + "V".Repeat(70000) + "\r\n\r\n"
+	t.Assert(match ParseHeaders(oversizedHdr) {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+
 	// Invalid headers
 	var badHdr = Headers.New()
 	badHdr.Add("Bad:Key", "val")
