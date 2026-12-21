@@ -711,3 +711,121 @@ fun TestClientServerErrorAndClosedState(t: ^testing.Test) {
 
 	_ = serverTask.Join()
 }
+
+@Test
+fun TestTwoClientsHaveDistinctInboxPrefixes(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+		let handlers: List[Task[I64]] = []
+		var accepted = 0
+		for accepted < 2 {
+			match listener.Accept() {
+				.Ok(conn) => {
+					handlers.Push(spawn {
+						var c = conn
+						ServeMockNats(var c, "")
+						1
+					})
+				}
+				.Err(_) => {}
+			}
+			accepted += 1
+		}
+		var served = 0
+		for h in handlers {
+			served += h.Join()
+		}
+		served
+	}
+
+	var clientA = match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect A failed: " + e.ToString())
+			return
+		}
+	}
+	var clientB = match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			clientA.Close()
+			t.Fail("connect B failed: " + e.ToString())
+			return
+		}
+	}
+	clientA.SetReadTimeoutMs(3000)
+	clientA.SetWriteTimeoutMs(3000)
+	clientB.SetReadTimeoutMs(3000)
+	clientB.SetWriteTimeoutMs(3000)
+
+	let inboxA = clientA.NewInbox()
+	let inboxB = clientB.NewInbox()
+
+	t.Assert(inboxA.StartsWith("_INBOX."))
+	t.Assert(inboxB.StartsWith("_INBOX."))
+	t.Assert(inboxA.EndsWith(".1"))
+	t.Assert(inboxB.EndsWith(".1"))
+
+	let prefixA = inboxA.Slice(0, inboxA.Len() - 1)
+	let prefixB = inboxB.Slice(0, inboxB.Len() - 1)
+	t.Equal(prefixA.Len(), 32)
+	t.Equal(prefixB.Len(), 32)
+	t.Assert(prefixA.EndsWith("."))
+	t.Assert(prefixB.EndsWith("."))
+
+	let hexA = prefixA.Slice(7, prefixA.Len() - 1)
+	let hexB = prefixB.Slice(7, prefixB.Len() - 1)
+	t.Equal(hexA.Len(), 24)
+	t.Equal(hexB.Len(), 24)
+
+	var i = 0
+	for i < hexA.Len() {
+		let b = hexA.ByteAt(i)
+		t.Assert(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f', "inbox A hex must be lowercase")
+		i += 1
+	}
+	i = 0
+	for i < hexB.Len() {
+		let b = hexB.ByteAt(i)
+		t.Assert(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f', "inbox B hex must be lowercase")
+		i += 1
+	}
+
+	// Full inbox subjects must be valid NATS subjects.
+	t.Assert(match EncodePub(inboxA, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match EncodePub(inboxB, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	// Prefixes and generated inbox subjects must differ across clients.
+	t.Assert(prefixA != prefixB)
+	t.Assert(inboxA != inboxB)
+
+	// Subsequent inboxes on the same client share its prefix and advance the sequence.
+	let inboxA2 = clientA.NewInbox()
+	t.Assert(inboxA2.StartsWith(prefixA))
+	t.Assert(inboxA2 != inboxA)
+	t.Assert(match EncodePub(inboxA2, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	clientA.Close()
+	clientB.Close()
+	t.Equal(serverTask.Join(), 2)
+}
