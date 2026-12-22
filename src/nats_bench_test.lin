@@ -1,0 +1,148 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+
+fun BenchPayloadString(size: I64) -> String {
+	let pattern = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < size {
+		sb.AppendByte(pattern.ByteAt(i % 16))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BenchPayloadBytes(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i = 0
+	for i < size {
+		out.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchEncodePub1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	b.SetBytes(1024)
+	b.Iter(() => {
+		match EncodePub("bench.subject", "", payload) {
+			.Ok(wire) => b.Keep(wire.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchEncodeHPubHeaders1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	var hdrs = Headers.New()
+	hdrs.Add("X-Trace-Id", "trace-1234567890abcdef")
+	hdrs.Add("X-Source", "nats-bench")
+	hdrs.Add("X-Priority", "high")
+	b.SetBytes(1024)
+	b.Iter(() => {
+		match EncodeHPub("bench.subject", "bench.reply", hdrs, payload) {
+			.Ok(wire) => b.Keep(wire.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchDecodeMsg1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let frame = "MSG bench.subject 1 1024\r\n" + payload + "\r\n"
+	let dec = box Decoder.New()
+	b.SetBytes(frame.Len())
+	b.Iter(() => {
+		(*dec).Clear()
+		(*dec).FeedString(frame)
+		match (*dec).DecodeNext() {
+			.Ok(.Some(.Msg(m))) => b.Keep(m.payload.Len())
+			_ => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchDecodeHMsgHeaders1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let hdrText = "NATS/1.0\r\nX-Trace-Id: trace-1234567890abcdef\r\nX-Source: nats-bench\r\nX-Priority: high\r\n\r\n"
+	let total = hdrText.Len() + payload.Len()
+	let frame = "HMSG bench.subject 1 " + hdrText.Len().ToString() + " " + total.ToString() + "\r\n" + hdrText + payload + "\r\n"
+	let dec = box Decoder.New()
+	b.SetBytes(frame.Len())
+	b.Iter(() => {
+		(*dec).Clear()
+		(*dec).FeedString(frame)
+		match (*dec).DecodeNext() {
+			.Ok(.Some(.HMsg(m))) => b.Keep(m.payload.Len())
+			_ => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => panic "nats bench: listen failed"
+	}
+	let port = listener.Port()
+	let payload = BenchPayloadBytes(1024)
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var tr = Transport.Plain(tcp)
+		defer {
+			tr.Close()
+		}
+		let echo: List[U8] = List[U8].WithCapacity(4096)
+		for true {
+			echo.Clear()
+			let n = match tr.ReadInto(echo, 4096) {
+				.Ok(got) => got
+				.Err(_) => return false
+			}
+			if n == 0 { return true }
+			match tr.WriteString(String.FromBytes(echo.AsSlice())) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+	let clientTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(c) => c
+		.Err(_) => panic "nats bench: connect failed"
+	}
+	var tr = Transport.Plain(clientTcp)
+	let readBuf: List[U8] = List[U8].WithCapacity(2048)
+	b.SetBytes(2048)
+	b.Iter(() => {
+		match tr.WriteAll(payload.AsSlice()) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(false)
+		}
+		readBuf.Clear()
+		var got: I64 = 0
+		for got < 1024 {
+			let n = match tr.ReadInto(readBuf, 1024 - got) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n == 0 { break }
+			got += n
+		}
+		b.Keep(got)
+	})
+	tr.Close()
+	listener.Close()
+	_ = serverTask.Join()
+}

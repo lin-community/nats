@@ -254,10 +254,10 @@ def Headers {
 	/// Returns the first value matching `key` (case-insensitive), or `.None` if absent.
 
 	pub fun Get(self, key: String) -> ?String {
-		let target = key.ToLower()
+		let target = key.ToAsciiLower()
 		var i = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key.ToLower() == target {
+			if self.entries[i].key.ToAsciiLower() == target {
 				return .Some(self.entries[i].value)
 			}
 			i += 1
@@ -268,11 +268,11 @@ def Headers {
 	/// Returns all values matching `key` (case-insensitive) in insertion order.
 
 	pub fun GetAll(self, key: String) -> List[String] {
-		let target = key.ToLower()
+		let target = key.ToAsciiLower()
 		let out: List[String] = []
 		var i = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key.ToLower() == target {
+			if self.entries[i].key.ToAsciiLower() == target {
 				out.Push(self.entries[i].value)
 			}
 			i += 1
@@ -292,12 +292,12 @@ def Headers {
 	/// Removes all entries matching `key` (case-insensitive). Returns `true` if any were removed.
 
 	pub fun Del(var self, key: String) -> Bool {
-		let target = key.ToLower()
+		let target = key.ToAsciiLower()
 		let kept: List[HeaderEntry] = []
 		var removed = false
 		var i = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key.ToLower() == target {
+			if self.entries[i].key.ToAsciiLower() == target {
 				removed = true
 			} else {
 				kept.Push(self.entries[i])
@@ -511,40 +511,12 @@ pub struct ServerInfo {
 	pub rawJson: String
 }
 
-fun JsonStrOr(v: ^json.JsonValue, fallback: String) -> String {
-	match *v {
-		.Str(s) => s
-		_ => fallback
-	}
-}
-
-fun JsonIntOr(v: ^json.JsonValue, fallback: I64) -> I64 {
-	match *v {
-		.Int(n) => n
-		_ => fallback
-	}
-}
-
-fun JsonBoolOr(v: ^json.JsonValue, fallback: Bool) -> Bool {
-	match *v {
-		.Bool(b) => b
-		_ => fallback
-	}
-}
-
-fun JsonStrList(v: ^json.JsonValue) -> List[String] {
+fun JsonStrList(doc: json.JsonValue, key: String) -> List[String] {
 	let out: List[String] = []
-	match *v {
-		.Arr(items) => {
-			var i = 0
-			for i < items.Len() {
-				if let .Str(s) = *items[i] {
-					out.Push(s)
-				}
-				i += 1
-			}
+	for item in doc.GetArr(key) ?? [] {
+		if let .Str(s) = item {
+			out.Push(s)
 		}
-		_ => {}
 	}
 	out
 }
@@ -582,27 +554,30 @@ def ServerInfo {
 		if !IsStrictJsonObject(trimmed) {
 			return .Err(NatsError.Protocol("INFO payload is not valid JSON"))
 		}
-		let doc = json.JsonValue.Parse(trimmed)
-		match *doc {
+		let doc = match json.JsonValue.Parse(trimmed) {
+			.Ok(v) => v
+			.Err(_) => return .Err(NatsError.Protocol("failed to parse INFO JSON object"))
+		}
+		match doc {
 			.Obj(_) => {}
 			_ => return .Err(NatsError.Protocol("failed to parse INFO JSON object"))
 		}
 		.Ok(ServerInfo{
-			serverId: JsonStrOr(doc.Get("server_id"), "")
-			serverName: JsonStrOr(doc.Get("server_name"), "")
-			version: JsonStrOr(doc.Get("version"), "")
-			proto: JsonIntOr(doc.Get("proto"), 0)
-			host: JsonStrOr(doc.Get("host"), "")
-			port: JsonIntOr(doc.Get("port"), 0)
-			headers: JsonBoolOr(doc.Get("headers"), false)
-			maxPayload: JsonIntOr(doc.Get("max_payload"), 1048576)
-			authRequired: JsonBoolOr(doc.Get("auth_required"), false)
-			tlsRequired: JsonBoolOr(doc.Get("tls_required"), false)
-			clientId: JsonIntOr(doc.Get("client_id"), 0)
-			clientIp: JsonStrOr(doc.Get("client_ip"), "")
-			nonce: JsonStrOr(doc.Get("nonce"), "")
-			jetstream: JsonBoolOr(doc.Get("jetstream"), false)
-			connectUrls: JsonStrList(doc.Get("connect_urls"))
+			serverId: doc.GetStr("server_id") ?? ""
+			serverName: doc.GetStr("server_name") ?? ""
+			version: doc.GetStr("version") ?? ""
+			proto: doc.GetInt("proto") ?? 0
+			host: doc.GetStr("host") ?? ""
+			port: doc.GetInt("port") ?? 0
+			headers: doc.GetBool("headers") ?? false
+			maxPayload: doc.GetInt("max_payload") ?? 1048576
+			authRequired: doc.GetBool("auth_required") ?? false
+			tlsRequired: doc.GetBool("tls_required") ?? false
+			clientId: doc.GetInt("client_id") ?? 0
+			clientIp: doc.GetStr("client_ip") ?? ""
+			nonce: doc.GetStr("nonce") ?? ""
+			jetstream: doc.GetBool("jetstream") ?? false
+			connectUrls: JsonStrList(doc, "connect_urls")
 			rawJson: trimmed
 		})
 	}
@@ -649,28 +624,28 @@ def ConnectOptions {
 	/// Serializes these options into a compact JSON object for `CONNECT`.
 
 	pub fun ToJson(self) -> String {
-		let entries: List[json.JsonEntry] = [json.JsonEntry{ key: "verbose"; val: box json.JsonValue.Bool(self.verbose) }, json.JsonEntry{ key: "pedantic"; val: box json.JsonValue.Bool(self.pedantic) }, json.JsonEntry{ key: "tls_required"; val: box json.JsonValue.Bool(self.tlsRequired) }]
+		let entries: Map[String, json.JsonValue] = [:]
+		entries.Set("verbose", .Bool(self.verbose))
+		entries.Set("pedantic", .Bool(self.pedantic))
+		entries.Set("tls_required", .Bool(self.tlsRequired))
 		if self.authToken.Len() > 0 {
-			entries.Push(json.JsonEntry{ key: "auth_token"; val: box json.JsonValue.Str(self.authToken) })
+			entries.Set("auth_token", .Str(self.authToken))
 		}
 		if self.user.Len() > 0 {
-			entries.Push(json.JsonEntry{ key: "user"; val: box json.JsonValue.Str(self.user) })
+			entries.Set("user", .Str(self.user))
 		}
 		if self.pass.Len() > 0 {
-			entries.Push(json.JsonEntry{ key: "pass"; val: box json.JsonValue.Str(self.pass) })
+			entries.Set("pass", .Str(self.pass))
 		}
 		if self.name.Len() > 0 {
-			entries.Push(json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(self.name) })
+			entries.Set("name", .Str(self.name))
 		}
-		entries.Push(json.JsonEntry{ key: "lang"; val: box json.JsonValue.Str(self.lang) })
-		entries.Push(json.JsonEntry{ key: "version"; val: box json.JsonValue.Str(self.version) })
-		entries.Push(json.JsonEntry{ key: "protocol"; val: box json.JsonValue.Int(self.protocol) })
-		entries.Push(json.JsonEntry{ key: "echo"; val: box json.JsonValue.Bool(self.echo) })
-		entries.Push(json.JsonEntry{ key: "headers"; val: box json.JsonValue.Bool(self.headers) })
-		entries.Push(json.JsonEntry{
-			key: "no_responders"
-			val: box json.JsonValue.Bool(self.noResponders)
-		})
+		entries.Set("lang", .Str(self.lang))
+		entries.Set("version", .Str(self.version))
+		entries.Set("protocol", .Int(self.protocol))
+		entries.Set("echo", .Bool(self.echo))
+		entries.Set("headers", .Bool(self.headers))
+		entries.Set("no_responders", .Bool(self.noResponders))
 		let obj = json.JsonValue.Obj(entries)
 		obj.Stringify()
 	}
@@ -685,25 +660,28 @@ def ConnectOptions {
 		if !IsStrictJsonObject(trimmed) {
 			return .Err(NatsError.Protocol("CONNECT payload is not valid JSON"))
 		}
-		let doc = json.JsonValue.Parse(trimmed)
-		match *doc {
+		let doc = match json.JsonValue.Parse(trimmed) {
+			.Ok(v) => v
+			.Err(_) => return .Err(NatsError.Protocol("failed to parse CONNECT JSON object"))
+		}
+		match doc {
 			.Obj(_) => {}
 			_ => return .Err(NatsError.Protocol("failed to parse CONNECT JSON object"))
 		}
 		.Ok(ConnectOptions{
-			verbose: JsonBoolOr(doc.Get("verbose"), false)
-			pedantic: JsonBoolOr(doc.Get("pedantic"), false)
-			tlsRequired: JsonBoolOr(doc.Get("tls_required"), false)
-			authToken: JsonStrOr(doc.Get("auth_token"), "")
-			user: JsonStrOr(doc.Get("user"), "")
-			pass: JsonStrOr(doc.Get("pass"), "")
-			name: JsonStrOr(doc.Get("name"), "")
-			lang: JsonStrOr(doc.Get("lang"), "")
-			version: JsonStrOr(doc.Get("version"), "")
-			protocol: JsonIntOr(doc.Get("protocol"), 0)
-			echo: JsonBoolOr(doc.Get("echo"), true)
-			headers: JsonBoolOr(doc.Get("headers"), false)
-			noResponders: JsonBoolOr(doc.Get("no_responders"), false)
+			verbose: doc.GetBool("verbose") ?? false
+			pedantic: doc.GetBool("pedantic") ?? false
+			tlsRequired: doc.GetBool("tls_required") ?? false
+			authToken: doc.GetStr("auth_token") ?? ""
+			user: doc.GetStr("user") ?? ""
+			pass: doc.GetStr("pass") ?? ""
+			name: doc.GetStr("name") ?? ""
+			lang: doc.GetStr("lang") ?? ""
+			version: doc.GetStr("version") ?? ""
+			protocol: doc.GetInt("protocol") ?? 0
+			echo: doc.GetBool("echo") ?? true
+			headers: doc.GetBool("headers") ?? false
+			noResponders: doc.GetBool("no_responders") ?? false
 		})
 	}
 }

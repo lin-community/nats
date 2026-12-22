@@ -723,3 +723,37 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		_ => false
 	})
 }
+
+@Test
+fun TestDecoderCompactsPipelinedReadBuffer(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 2000 {
+		sb.Append("PING\r\n")
+		i += 1
+	}
+	let wire = sb.Build()
+	var dec = Decoder.New()
+	dec.FeedString(wire)
+	var count = 0
+	for dec.Buffered() > 0 {
+		match dec.DecodeNext() {
+			.Ok(.Some(.Ping)) => {
+				count += 1
+			}
+			_ => {
+				t.Fail("pipelined PING decode failed")
+				return
+			}
+		}
+	}
+	t.Equal(count, 2000)
+	t.Equal(dec.Buffered(), 0)
+	// After compaction the buffer remains usable for subsequent frames.
+	dec.FeedString("PONG\r\n")
+	t.Assert(match dec.DecodeNext() {
+		.Ok(.Some(.Pong)) => true
+		_ => false
+	})
+	t.Equal(dec.Buffered(), 0)
+}

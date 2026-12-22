@@ -125,7 +125,7 @@ fun SplitOpAndRest(line: String) -> OpLine {
 	for i < n && line.ByteAt(i) != b' ' && line.ByteAt(i) != b'\t' {
 		i += 1
 	}
-	let kw = line.Slice(0, i).ToUpper()
+	let kw = line.Slice(0, i).ToAsciiUpper()
 	for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t') {
 		i += 1
 	}
@@ -353,27 +353,18 @@ def FrameBuffer {
 	}
 
 	fun Feed(var self, data: Slice[U8]) {
-		var i = 0
-		for i < data.Len() {
-			self.buf.Push(data[i])
-			i += 1
-		}
+		if data.Len() == 0 { return }
+		self.buf.AppendSlice(data)
 	}
 
 	fun FeedString(var self, s: String) {
-		var i = 0
-		for i < s.Len() {
-			self.buf.Push(s.ByteAt(i))
-			i += 1
-		}
+		if s.Len() == 0 { return }
+		self.buf.AppendSlice(s.Bytes())
 	}
 
 	fun FeedBytes(var self, data: List[U8]) {
-		var i = 0
-		for i < data.Len() {
-			self.buf.Push(data[i])
-			i += 1
-		}
+		if data.Len() == 0 { return }
+		self.buf.AppendSlice(data.AsSlice())
 	}
 
 	fun MaybeCompact(var self) {
@@ -384,25 +375,16 @@ def FrameBuffer {
 		}
 		if self.pos >= 4096 && self.pos * 2 >= self.buf.Len() {
 			let rem = self.buf.Len() - self.pos
-			let next: List[U8] = []
-			var i = 0
-			for i < rem {
-				next.Push(self.buf[self.pos + i])
-				i += 1
-			}
+			let next = List[U8].WithCapacity(rem)
+			next.AppendSlice(self.buf[self.pos..self.buf.Len()])
 			self.buf = next
 			self.pos = 0
 		}
 	}
 
 	fun BytesToStr(self, start: I64, end: I64) -> String {
-		let sb = StringBuilder.New()
-		var i = start
-		for i < end {
-			sb.AppendByte(self.buf[i])
-			i += 1
-		}
-		sb.Build()
+		if end <= start { return "" }
+		String.FromBytes(self.buf[start..end])
 	}
 
 	/// Reads a `\r\n`-terminated line (without `\r\n`).
