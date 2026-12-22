@@ -1,6 +1,6 @@
 [package]
 name = "nats"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin NATS text protocol client library built on std.net with decoupled streaming codec and header support."
@@ -8,4 +8,4 @@ description_zh = "基于 std.net 的纯 Lin NATS 文本协议客户端库，提�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.1.9"
+"lin-community/tls" = ">=0.2.0"
