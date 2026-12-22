@@ -425,13 +425,11 @@ fun TestDecoderFromReader(t: ^testing.Test) {
 	var dec = Decoder.New()
 
 	t.Assert(match dec.DecodeFromReader(var r) {
-
 		.Ok(.Ok) => true
 		_ => false
 	})
 
 	t.Assert(match dec.DecodeFromReader(var r) {
-
 		.Ok(.Pong) => true
 		_ => false
 	})

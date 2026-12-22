@@ -73,7 +73,7 @@ fun SplitOpAndRest(line: String) -> OpLine {
 	for i < n && line.ByteAt(i) != b' ' && line.ByteAt(i) != b'\t' {
 		i += 1
 	}
-	let kw = line.Slice(0, i).ToUpper()
+	let kw = line.Slice(0, i).ToAsciiUpper()
 	for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t') {
 		i += 1
 	}
