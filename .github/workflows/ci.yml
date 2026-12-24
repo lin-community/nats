@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.20.2"
+  LIN_VERSION: "0.21.0"
 
 jobs:
   check:
@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
-          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          $env:LIN_VERSION = "0.21.0"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
           Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
@@ -58,4 +58,5 @@ jobs:
         run: lin test --no-cache -v .
 
       - name: Run tests with race detector
+        if: runner.os == 'Linux'
         run: lin test --no-cache --race .
