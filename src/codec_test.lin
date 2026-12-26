@@ -461,6 +461,190 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		_ => false
 	})
 
+	// Strict subject / token validation
+	t.Assert(match EncodePub("foo..bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub(".foo", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.*", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.>", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo\0bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.bar", "bad reply", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeHPub("foo.*", "", Headers.New(), "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo\x01bar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo\x7Fbar", "", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodePub("foo.bar", "bad.reply*", "x") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeMsg(Message.New("foo.*", "x")) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+
+	// SUB allows valid wildcards only as whole tokens (<'>' must be last)
+	t.Assert(match EncodeSub("foo.*", "", "1") {
+		.Ok(w) => w == "SUB foo.* 1\r\n"
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.>", "", "1") {
+		.Ok(w) => w == "SUB foo.> 1\r\n"
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.>.bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo*", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo..bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub(".foo", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.*bar", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo.bar*", "", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeSub("*", "", "1") {
+		.Ok(w) => w == "SUB * 1\r\n"
+		_ => false
+	})
+	t.Assert(match EncodeSub("foo", "bad\r\nqueue", "1") {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+	t.Assert(match EncodeUnsub("1\r\n", .None) {
+		.Err(e) => e.kind == .InvalidArgument
+		_ => false
+	})
+
+	// Strict INFO / CONNECT JSON validation
+	t.Assert(match DecodeServerOp("INFO {garbage}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":01}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":1,}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":\"\\uZZZZ\"}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"a\":1} trailing}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("CONNECT {bad}\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("INFO {\"server_id\":\"ok\",\"proto\":1}\r\n") {
+		.Ok(.Info(info)) => info.serverId == "ok" && info.proto == 1
+		_ => false
+	})
+	// Nested containers within the depth limit are accepted; excessive nesting is rejected.
+	t.Assert(match DecodeServerOp("INFO {\"a\":[{\"b\":[1,2]}]}\r\n") {
+		.Ok(.Info(_)) => true
+		_ => false
+	})
+	let deepJson = "{\"a\":" + "[".Repeat(80) + "0" + "]".Repeat(80) + "}"
+	t.Assert(match DecodeServerOp("INFO " + deepJson + "\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+
+	// Control line and header block limits
+	let bigLine = "PING " + "A".Repeat(5000) + "\r\n"
+	t.Assert(match DecodeServerOp(bigLine) {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeServerOp("HMSG a 1 70000 70000\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	t.Assert(match DecodeClientOp("HPUB a 70000 70000\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// ParseHeaders directly rejects oversized header blocks.
+	let oversizedHdr = "NATS/1.0\r\nK: " + "V".Repeat(70000) + "\r\n\r\n"
+	t.Assert(match ParseHeaders(oversizedHdr) {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// Exact control-line boundary (4096 accepted, 4097 rejected).
+	let maxLine = "-ERR " + "A".Repeat(4096 - 5)
+	t.Assert(maxLine.Len() == 4096)
+	t.Assert(match DecodeServerOp(maxLine + "\r\n") {
+		.Ok(.Err(_)) => true
+		_ => false
+	})
+	t.Assert(match DecodeServerOp(maxLine + "A\r\n") {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+	// Oversized control line is rejected even before CRLF arrives (chunked stream).
+	var chunkDec = Decoder.New()
+	chunkDec.FeedString("PING " + "A".Repeat(3000))
+	t.Assert(match chunkDec.DecodeNext() {
+		.Ok(.None) => true
+		_ => false
+	})
+	chunkDec.FeedString("A".Repeat(2000))
+	t.Assert(match chunkDec.DecodeNext() {
+		.Err(e) => e.kind == .Protocol
+		_ => false
+	})
+
 	// Invalid headers
 	var badHdr = Headers.New()
 	badHdr.Add("Bad:Key", "val")
@@ -538,4 +722,38 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		.Err(e) => e.kind == .Protocol
 		_ => false
 	})
+}
+
+@Test
+fun TestDecoderCompactsPipelinedReadBuffer(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 2000 {
+		sb.Append("PING\r\n")
+		i += 1
+	}
+	let wire = sb.Build()
+	var dec = Decoder.New()
+	dec.FeedString(wire)
+	var count = 0
+	for dec.Buffered() > 0 {
+		match dec.DecodeNext() {
+			.Ok(.Some(.Ping)) => {
+				count += 1
+			}
+			_ => {
+				t.Fail("pipelined PING decode failed")
+				return
+			}
+		}
+	}
+	t.Equal(count, 2000)
+	t.Equal(dec.Buffered(), 0)
+	// After compaction the buffer remains usable for subsequent frames.
+	dec.FeedString("PONG\r\n")
+	t.Assert(match dec.DecodeNext() {
+		.Ok(.Some(.Pong)) => true
+		_ => false
+	})
+	t.Equal(dec.Buffered(), 0)
 }

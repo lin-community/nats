@@ -1,8 +1,10 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
+import std.io
 import std.net
 import std.strings
 import std.testing
+import tls
 
 struct MockSub {
 	sid: String
@@ -186,27 +188,30 @@ def MockNatsServer {
 	}
 }
 
-fun ServeMockNats(var conn: net.TcpStream, requireToken: String) {
-	defer {
-		conn.Close()
-	}
+fun MockInfoLine(requireToken: String, tlsRequired: Bool) -> String {
 	let authStr = if requireToken.Len() > 0 { "true" } else { "false" }
-	let infoJson = "{\"server_id\":\"MOCK_NATS_1\",\"server_name\":\"mock-nats\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"auth_required\":" + authStr + "}"
-	match conn.Write(EncodeInfo(infoJson).Bytes()) {
-		.Ok(_) => {}
-		.Err(_) => return
-	}
+	let tlsStr = if tlsRequired { "true" } else { "false" }
+	"{\"server_id\":\"MOCK_NATS_1\",\"server_name\":\"mock-nats\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"auth_required\":" + authStr + ",\"tls_required\":" + tlsStr + "}"
+}
 
+fun ServeMockNatsTransport(var conn: Transport, requireToken: String, sendInfo: Bool, tlsRequired: Bool) {
+	if sendInfo {
+		match conn.WriteString(EncodeInfo(MockInfoLine(requireToken, tlsRequired))) {
+			.Ok(_) => {}
+			.Err(_) => return
+		}
+	}
 	var srv = MockNatsServer.New(requireToken)
 	var dec = ClientDecoder.New()
+	let buf = List[U8].WithCapacity(4096)
 	for true {
-		let buf: List[U8] = []
-		let n = match conn.Read(buf, 4096) {
+		buf.Clear()
+		let n = match conn.ReadInto(buf, 4096) {
 			.Ok(got) => got
 			.Err(_) => break
 		}
 		if n == 0 { break }
-		dec.FeedString(String.FromBytes(buf[0..buf.Len()]))
+		dec.Feed(buf.AsSlice())
 		for true {
 			let op = match dec.DecodeNext() {
 				.Ok(.Some(o)) => o
@@ -215,13 +220,21 @@ fun ServeMockNats(var conn: net.TcpStream, requireToken: String) {
 			}
 			let reply = srv.HandleOp(op)
 			if reply.Len() > 0 {
-				match conn.Write(reply.Bytes()) {
+				match conn.WriteString(reply) {
 					.Ok(_) => {}
 					.Err(_) => return
 				}
 			}
 		}
 	}
+}
+
+fun ServeMockNats(var conn: net.TcpStream, requireToken: String) {
+	defer {
+		conn.Close()
+	}
+	var t = Transport.Plain(conn)
+	ServeMockNatsTransport(var t, requireToken, true, false)
 }
 
 @Test
@@ -711,4 +724,524 @@ fun TestClientServerErrorAndClosedState(t: ^testing.Test) {
 	})
 
 	_ = serverTask.Join()
+}
+
+@Test
+fun TestTwoClientsHaveDistinctInboxPrefixes(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+
+	let serverTask = spawn {
+		let handlers: List[Task[I64]] = []
+		var accepted = 0
+		for accepted < 2 {
+			match listener.Accept() {
+				.Ok(conn) => {
+					handlers.Push(spawn {
+						var c = conn
+						ServeMockNats(var c, "")
+						1
+					})
+				}
+				.Err(_) => {}
+			}
+			accepted += 1
+		}
+		var served = 0
+		for h in handlers {
+			served += h.Join()
+		}
+		served
+	}
+
+	var clientA = match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect A failed: " + e.ToString())
+			return
+		}
+	}
+	var clientB = match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			clientA.Close()
+			t.Fail("connect B failed: " + e.ToString())
+			return
+		}
+	}
+	clientA.SetReadTimeoutMs(3000)
+	clientA.SetWriteTimeoutMs(3000)
+	clientB.SetReadTimeoutMs(3000)
+	clientB.SetWriteTimeoutMs(3000)
+
+	let inboxA = clientA.NewInbox()
+	let inboxB = clientB.NewInbox()
+
+	t.Assert(inboxA.StartsWith("_INBOX."))
+	t.Assert(inboxB.StartsWith("_INBOX."))
+	t.Assert(inboxA.EndsWith(".1"))
+	t.Assert(inboxB.EndsWith(".1"))
+
+	let prefixA = inboxA.Slice(0, inboxA.Len() - 1)
+	let prefixB = inboxB.Slice(0, inboxB.Len() - 1)
+	t.Equal(prefixA.Len(), 32)
+	t.Equal(prefixB.Len(), 32)
+	t.Assert(prefixA.EndsWith("."))
+	t.Assert(prefixB.EndsWith("."))
+
+	let hexA = prefixA.Slice(7, prefixA.Len() - 1)
+	let hexB = prefixB.Slice(7, prefixB.Len() - 1)
+	t.Equal(hexA.Len(), 24)
+	t.Equal(hexB.Len(), 24)
+
+	var i = 0
+	for i < hexA.Len() {
+		let b = hexA.ByteAt(i)
+		t.Assert(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f', "inbox A hex must be lowercase")
+		i += 1
+	}
+	i = 0
+	for i < hexB.Len() {
+		let b = hexB.ByteAt(i)
+		t.Assert(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f', "inbox B hex must be lowercase")
+		i += 1
+	}
+
+	// Full inbox subjects must be valid NATS subjects.
+	t.Assert(match EncodePub(inboxA, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match EncodePub(inboxB, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	// Prefixes and generated inbox subjects must differ across clients.
+	t.Assert(prefixA != prefixB)
+	t.Assert(inboxA != inboxB)
+
+	// Subsequent inboxes on the same client share its prefix and advance the sequence.
+	let inboxA2 = clientA.NewInbox()
+	t.Assert(inboxA2.StartsWith(prefixA))
+	t.Assert(inboxA2 != inboxA)
+	t.Assert(match EncodePub(inboxA2, "", "") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	clientA.Close()
+	clientB.Close()
+	t.Equal(serverTask.Join(), 2)
+}
+
+fun ServeMockTlsNats(conn: net.TcpStream, srvCfg: tls.TlsServerConfig, requireToken: String) {
+	var tcp = conn
+	let info = EncodeInfo(MockInfoLine(requireToken, true))
+	match io.WriteAll[net.TcpStream](var tcp, info.Bytes()) {
+		.Ok(_) => {}
+		.Err(_) => {
+			tcp.Close()
+			return
+		}
+	}
+	var tlsStream = match tls.TlsServer.Accept(tcp, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			tcp.Close()
+			return
+		}
+	}
+	var t = Transport.Tls(tlsStream)
+	ServeMockNatsTransport(var t, requireToken, false, true)
+	t.Close()
+}
+
+@Test
+fun TestLegacyOptionsStructLiteralDefaultsTlsOff(t: ^testing.Test) {
+	let legacy = Options{
+		host: "127.0.0.1"
+		port: 4222
+		connect: ConnectOptions.Default()
+		readTimeoutMs: 0
+		writeTimeoutMs: 0
+		inboxPrefix: "_INBOX.legacy."
+	}
+	t.Assert(!legacy.tlsEnabled)
+	t.Equal(legacy.tlsServerName, "")
+	t.Equal(legacy.tlsRootCaPem, "")
+	t.Equal(legacy.connect.headers, true)
+	let defaults = Options.Default()
+	t.Assert(!defaults.tlsEnabled)
+	t.Equal(defaults.tlsServerName, "")
+	t.Equal(defaults.tlsRootCaPem, "")
+}
+
+@Test
+fun TestTlsLoopbackPubSubAndRequestReply(t: ^testing.Test) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("server config failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			ServeMockTlsNats(conn, srvCfg, "")
+		}
+		true
+	}
+
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	opts.tlsEnabled = true
+	opts.tlsServerName = "localhost"
+	opts.tlsRootCaPem = certPem
+	var client = match Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS connect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(client.IsTls())
+
+	let sub = match client.Subscribe("events.tls") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLS subscribe failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	match client.Publish("events.tls", "secure-hello") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("TLS publish failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	let msg = match client.NextMsgFor(sub.sid) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("TLS NextMsgFor failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(msg.subject, "events.tls")
+	t.Equal(msg.payload, "secure-hello")
+
+	let reply = match client.Request("svc.echo", "secure-ping") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("TLS Request failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(reply.payload, "echo:secure-ping")
+
+	var reqHdrs = Headers.New()
+	reqHdrs.Add("X-Req", "on")
+	let hreply = match client.RequestWithHeaders("svc.echo", reqHdrs, "hdr-ping") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("TLS RequestWithHeaders failed: " + e.ToString())
+			client.Close()
+			return
+		}
+	}
+	t.Equal(hreply.payload, "hecho:hdr-ping")
+	t.Equal(hreply.Header("X-Echo") ?? "", "on")
+
+	client.Close()
+	t.Assert(serverTask.Join(), "TLS mock server task failed")
+}
+
+@Test
+fun TestTlsRejectsBadCertificateAndHostname(t: ^testing.Test) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("server config failed: " + e)
+			return
+		}
+	}
+	let serverPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let otherCfg = match tls.TlsServerConfig.SelfSignedEd25519("other.local", ["other.local"], []) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("other server config failed: " + e)
+			return
+		}
+	}
+	let wrongPem = tls.EncodePemBlock("CERTIFICATE", otherCfg.certChainDer[0])
+
+	// Case 1: untrusted CA -> handshake rejected, no plaintext fallback.
+	var listener1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen1 failed: " + e.ToString())
+			return
+		}
+	}
+	let port1 = listener1.Port() as I64
+	let srv1 = spawn {
+		if let .Ok(conn) = listener1.Accept() {
+			ServeMockTlsNats(conn, srvCfg, "")
+		}
+		true
+	}
+	var opts1 = Options.Default()
+	opts1.host = "127.0.0.1"
+	opts1.port = port1
+	opts1.readTimeoutMs = 3000
+	opts1.writeTimeoutMs = 3000
+	opts1.tlsEnabled = true
+	opts1.tlsServerName = "localhost"
+	opts1.tlsRootCaPem = wrongPem
+	match Client.ConnectWithOptions(opts1) {
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			t.Fail("TLS connect must reject untrusted certificate")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected Io error kind for bad certificate")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected tls handshake failure, got: " + e.message)
+		}
+	}
+	_ = srv1.Join()
+	listener1.Close()
+
+	// Case 2: trusted CA but hostname mismatch -> handshake rejected.
+	var listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen2 failed: " + e.ToString())
+			return
+		}
+	}
+	let port2 = listener2.Port() as I64
+	let srv2 = spawn {
+		if let .Ok(conn) = listener2.Accept() {
+			ServeMockTlsNats(conn, srvCfg, "")
+		}
+		true
+	}
+	var opts2 = Options.Default()
+	opts2.host = "127.0.0.1"
+	opts2.port = port2
+	opts2.readTimeoutMs = 3000
+	opts2.writeTimeoutMs = 3000
+	opts2.tlsEnabled = true
+	opts2.tlsServerName = "wrong.example"
+	opts2.tlsRootCaPem = serverPem
+	match Client.ConnectWithOptions(opts2) {
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			t.Fail("TLS connect must reject hostname mismatch")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected Io error kind for hostname mismatch")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected tls handshake failure, got: " + e.message)
+		}
+	}
+	_ = srv2.Join()
+	listener2.Close()
+
+	// Case 3: invalid custom CA PEM rejected before handshake.
+	var listener3 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen3 failed: " + e.ToString())
+			return
+		}
+	}
+	let port3 = listener3.Port() as I64
+	let srv3 = spawn {
+		if let .Ok(conn) = listener3.Accept() {
+			ServeMockTlsNats(conn, srvCfg, "")
+		}
+		true
+	}
+	var opts3 = Options.Default()
+	opts3.host = "127.0.0.1"
+	opts3.port = port3
+	opts3.readTimeoutMs = 3000
+	opts3.writeTimeoutMs = 3000
+	opts3.tlsEnabled = true
+	opts3.tlsServerName = "localhost"
+	opts3.tlsRootCaPem = "not a pem"
+	match Client.ConnectWithOptions(opts3) {
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			t.Fail("TLS connect must reject invalid root CA PEM")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected Io error kind for invalid CA PEM")
+			t.Assert(e.message.Contains("invalid root CA PEM"), "expected root CA PEM error, got: " + e.message)
+		}
+	}
+	_ = srv3.Join()
+	listener3.Close()
+}
+
+@Test
+fun TestTlsRequiredRejectedWithoutDowngrade(t: ^testing.Test) {
+	// Case 1: server requires TLS, client has TLS disabled -> protocol error, no CONNECT bytes sent.
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-057 (explicit return true inside spawn loses result)
+		var ok = false
+		if let .Ok(conn) = listener.Accept() {
+			var t = Transport.Plain(conn)
+			let info = EncodeInfo(MockInfoLine("", true))
+			match t.WriteString(info) {
+				.Ok(_) => {
+					let buf = List[U8].WithCapacity(64)
+					let got = match t.ReadInto(buf, 64) {
+						.Ok(n) => n
+						.Err(_) => -1
+					}
+					ok = got <= 0 && buf.Len() == 0
+				}
+				.Err(_) => {}
+			}
+			t.Close()
+		}
+		ok
+	}
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.readTimeoutMs = 3000
+	opts.writeTimeoutMs = 3000
+	opts.tlsEnabled = false
+	match Client.ConnectWithOptions(opts) {
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			t.Fail("client must reject a server that requires TLS when tlsEnabled is false")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Protocol, "expected protocol error for tls_required server")
+			t.Assert(e.message.Contains("requires TLS"), "expected requires TLS message, got: " + e.message)
+		}
+	}
+	t.Assert(serverTask.Join(), "server must observe EOF without plaintext CONNECT")
+	listener.Close()
+
+	// Case 2: client requests TLS against a plaintext server -> handshake fails, no plaintext fallback.
+	var listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen2 failed: " + e.ToString())
+			return
+		}
+	}
+	let port2 = listener2.Port() as I64
+	let plainSrv = spawn {
+		if let .Ok(conn) = listener2.Accept() {
+			var tcp = conn
+			let info = EncodeInfo(MockInfoLine("", false))
+			_ = io.WriteAll[net.TcpStream](var tcp, info.Bytes())
+			tcp.Close()
+		}
+		true
+	}
+	var opts2 = Options.Default()
+	opts2.host = "127.0.0.1"
+	opts2.port = port2
+	opts2.readTimeoutMs = 3000
+	opts2.writeTimeoutMs = 3000
+	opts2.tlsEnabled = true
+	opts2.tlsServerName = "localhost"
+	match Client.ConnectWithOptions(opts2) {
+		.Ok(c) => {
+			var tmp = c
+			tmp.Close()
+			t.Fail("TLS client must not fall back to plaintext")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected Io error kind for failed TLS upgrade")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected tls handshake failure, got: " + e.message)
+		}
+	}
+	t.Assert(plainSrv.Join(), "plain server task failed")
+	listener2.Close()
+}
+
+@Test
+fun TestClientConnectIPv6Loopback(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Skip("IPv6 loopback unavailable: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockNats(var c, "")
+		}
+		true
+	}
+	var client = match Client.Connect("::1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 connect failed: " + e.ToString())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(3000)
+	client.SetWriteTimeoutMs(3000)
+	t.Assert(match client.Flush() {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	client.Close()
+	t.Assert(serverTask.Join(), "IPv6 mock server task failed")
 }

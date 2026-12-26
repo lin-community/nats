@@ -3,7 +3,9 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.atomic
 import std.net
+import std.rand
 import std.strings
 import std.time
 
@@ -14,12 +16,16 @@ pub struct Options {
 	pub readTimeoutMs: I64
 	pub writeTimeoutMs: I64
 	pub inboxPrefix: String
+	pub tlsEnabled: Bool = false
+	pub tlsServerName: String = ""
+	pub tlsRootCaPem: String = ""
 }
 
 def Options {
 	/// Connection configuration options for `Client.ConnectWithOptions`.
 
 	/// Returns default NATS connection options (`127.0.0.1:4222`, headers enabled, no timeouts).
+	/// An empty `inboxPrefix` lets each `Client` instance generate a random per-client inbox prefix.
 	pub fun Default() -> Options {
 		Options{
 			host: "127.0.0.1"
@@ -27,9 +33,66 @@ def Options {
 			connect: ConnectOptions.Default()
 			readTimeoutMs: 0
 			writeTimeoutMs: 0
-			inboxPrefix: "_INBOX.lin."
+			inboxPrefix: ""
+			tlsEnabled: false
+			tlsServerName: ""
+			tlsRootCaPem: ""
 		}
 	}
+}
+
+const INBOX_PREFIX_HEAD: String = "_INBOX."
+const INBOX_RANDOM_BYTES: I64 = 12
+
+unsafe var gFallbackInboxSeq: atomic.I64 = atomic.I64.New(0)
+
+fun BytesToHexLower(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bytes.Len() {
+		let b = bytes[i] as I64
+		sb.AppendByte(hex.ByteAt(b >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(b & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FallbackInboxBytes() -> List[U8] {
+	let seq = unsafe { gFallbackInboxSeq.FetchAdd(1) } as U64
+	let wall = time.SystemTime.Now().UnixNanos() as U64
+	let mono = time.NowNanos() as U64
+	let seed = wall ^ mono << 1 as U64 ^ seq * 0x9E3779B97F4A7C15 as U64
+	var rng = rand.Rng.FromSeed(seed)
+	let hi = rng.NextU64()
+	let lo = rng.NextU64()
+	let out: List[U8] = []
+	var i = 0
+	for i < 8 {
+		out.Push((hi >> (i * 8) as U64 & 255 as U64) as U8)
+		i += 1
+	}
+	i = 0
+	for i < 4 {
+		out.Push((lo >> (i * 8) as U64 & 255 as U64) as U8)
+		i += 1
+	}
+	out
+}
+
+fun GenerateInboxPrefix() -> String {
+	let bytes = match rand.RandomBytes(INBOX_RANDOM_BYTES) {
+		.Ok(raw) => {
+			if raw.Len() == INBOX_RANDOM_BYTES {
+				raw
+			} else {
+				FallbackInboxBytes()
+			}
+		}
+		.Err(_) => FallbackInboxBytes()
+	}
+	INBOX_PREFIX_HEAD + BytesToHexLower(bytes) + "."
 }
 
 pub struct Subscription {
@@ -39,7 +102,7 @@ pub struct Subscription {
 }
 
 pub struct Client {
-	stream: net.TcpStream
+	transport: Transport
 	decoder: Decoder
 	serverInfo: ServerInfo
 	nextSid: I64
@@ -73,9 +136,7 @@ def Client {
 		if opts.port <= 0 || opts.port > 65535 {
 			return .Err(NatsError.InvalidArgument("invalid port: " + opts.port.ToString()))
 		}
-		if opts.inboxPrefix.Len() == 0 {
-			return .Err(NatsError.InvalidArgument("inboxPrefix must not be empty"))
-		}
+		let inboxPrefix = if opts.inboxPrefix.Len() == 0 { GenerateInboxPrefix() } else { opts.inboxPrefix }
 		let addrs = match net.Resolve(opts.host) {
 			.Ok(list) => list
 			.Err(e) => return .Err(NatsError.Io("resolve host failed: " + e.ToString()))
@@ -83,25 +144,44 @@ def Client {
 		if addrs.Len() == 0 {
 			return .Err(NatsError.Io("resolve host failed: no addresses returned"))
 		}
-		var stream = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], opts.port as U16)) {
-			.Ok(s) => s
-			.Err(e) => return .Err(NatsError.Io("connect failed: " + e.ToString()))
+		let connectTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
+		let connectOpts = net.ConnectOptions{
+			timeout: time.Duration.FromMillis(connectTimeoutMs)
+			noDelay: true
+			keepAlive: false
+		}
+		var tcpOpt: ?net.TcpStream = .None
+		var lastConnectErr = ""
+		for addr in addrs {
+			match net.TcpStream.ConnectWith(net.SocketAddr.New(addr, opts.port as U16), connectOpts) {
+				.Ok(s) => {
+					tcpOpt = .Some(s)
+					break
+				}
+				.Err(e) => {
+					lastConnectErr = e.ToString()
+				}
+			}
+		}
+		var tcp = match tcpOpt {
+			.Some(s) => s
+			.None => return .Err(NatsError.Io("connect failed: " + lastConnectErr))
 		}
 		if opts.readTimeoutMs > 0 {
-			stream.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+			tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
 		}
 		if opts.writeTimeoutMs > 0 {
-			stream.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+			tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
 		}
 		var client = Client{
-			stream: stream
+			transport: .Plain(tcp)
 			decoder: Decoder.New()
 			serverInfo: ServerInfo.Empty()
 			nextSid: 1
 			nextInbox: 1
 			closed: false
 			verbose: opts.connect.verbose
-			inboxPrefix: opts.inboxPrefix
+			inboxPrefix: inboxPrefix
 			pendingMsgs: []
 			activeSubs: [:]
 		}
@@ -126,6 +206,36 @@ def Client {
 				client.Close()
 				return .Err(NatsError.Protocol("expected initial INFO frame from NATS server"))
 			}
+		}
+
+		// Refuse plaintext when the server requires TLS (never silently downgrade).
+		if client.serverInfo.tlsRequired && !opts.tlsEnabled {
+			client.Close()
+			return .Err(NatsError.Protocol("server requires TLS (tls_required=true) but Options.tlsEnabled is false"))
+		}
+
+		// Step 1b: Optional NATS STARTTLS upgrade after the initial INFO frame.
+		if opts.tlsEnabled {
+			if client.decoder.Buffered() != 0 {
+				client.Close()
+				return .Err(NatsError.Protocol("unexpected plaintext bytes after INFO before TLS upgrade"))
+			}
+			let tcpForTls = match client.transport {
+				.Plain(s) => s
+				.Tls(_) => {
+					client.Close()
+					return .Err(NatsError.Protocol("TLS upgrade requested on an already encrypted transport"))
+				}
+			}
+			let verifyName = if opts.tlsServerName.Len() > 0 { opts.tlsServerName } else { opts.host }
+			let tlsStream = match TlsHandshake(tcpForTls, verifyName, opts.tlsRootCaPem, opts.readTimeoutMs, opts.writeTimeoutMs) {
+				.Ok(s) => s
+				.Err(e) => {
+					client.Close()
+					return .Err(NatsError.Io("tls handshake failed: " + e))
+				}
+			}
+			client.transport = .Tls(tlsStream)
 		}
 
 		// Step 2: Send CONNECT + PING to validate connection and credentials.
@@ -162,6 +272,12 @@ def Client {
 		self.closed
 	}
 
+	/// Returns `true` when this client is connected over TLS 1.3.
+
+	pub fun IsTls(self) -> Bool {
+		self.transport.IsTls()
+	}
+
 	/// Returns the number of incoming messages currently buffered locally.
 
 	pub fun PendingCount(self) -> I64 {
@@ -171,13 +287,13 @@ def Client {
 	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.stream.SetReadTimeout(time.Duration.FromMillis(ms))
+		self.transport.SetReadTimeoutMs(ms)
 	}
 
 	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.stream.SetWriteTimeout(time.Duration.FromMillis(ms))
+		self.transport.SetWriteTimeoutMs(ms)
 	}
 
 	/// Generates a unique inbox subject string for request-reply operations.
@@ -401,39 +517,21 @@ def Client {
 
 	fun SendAll(var self, payload: String) -> Unit ! NatsError {
 		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
-		let bytes = payload.Bytes()
-		var pos = 0
-		let total = bytes.Len()
-		for pos < total {
-			match self.stream.Write(bytes[pos..total]) {
-				.Ok(n) => {
-					if n <= 0 { return .Err(NatsError.Io("socket wrote 0 bytes")) }
-					pos += n
-				}
-				.Err(e) => return .Err(NatsError.Io(e.ToString()))
-			}
+		match self.transport.WriteString(payload) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(NatsError.Io(e.ToString()))
 		}
-		.Ok(.())
 	}
 
 	fun ReadServerOp(var self) -> ServerOp ! NatsError {
 		if self.closed { return .Err(NatsError.Closed("connection is closed")) }
-		for true {
-			if let .Some(op) = try self.decoder.DecodeNext() {
-				return .Ok(op)
-			}
-			let buf: List[U8] = []
-			match self.stream.Read(buf, 4096) {
-				.Ok(n) => {
-					if n == 0 {
-						return .Err(NatsError.Incomplete("connection closed by peer (EOF)"))
-					}
-					self.decoder.FeedString(String.FromBytes(buf[0..buf.Len()]))
-				}
-				.Err(e) => return .Err(NatsError.Io(e.ToString()))
-			}
+		var t = self.transport
+		let res = self.decoder.DecodeFromReader(var t)
+		self.transport = t
+		match res {
+			.Ok(op) => .Ok(op)
+			.Err(e) => .Err(e)
 		}
-		.Err(NatsError.Incomplete("unexpected EOF"))
 	}
 
 	fun WaitForPong(var self) -> Unit ! NatsError {
@@ -504,7 +602,7 @@ def Client: Close {
 	pub fun Close(var self) {
 		if !self.closed {
 			self.closed = true
-			self.stream.Close()
+			self.transport.Close()
 			self.decoder.Clear()
 			self.pendingMsgs.Clear()
 			self.activeSubs = [:]

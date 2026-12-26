@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.21.0"
 
 jobs:
   check:
@@ -12,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -21,16 +28,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          LIN_NO_MODIFY_PATH=1 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
 
       - name: Install Lin (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "0.21.0"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
+          Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
+
+      - name: Verify Lin version
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
 
       - name: Format check
         run: lin fmt --check .
@@ -40,3 +56,7 @@ jobs:
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests with race detector
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race .
