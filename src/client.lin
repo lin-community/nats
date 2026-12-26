@@ -44,6 +44,7 @@ def Options {
 const INBOX_PREFIX_HEAD: String = "_INBOX."
 const INBOX_RANDOM_BYTES: I64 = 12
 
+// SAFETY: global monotonic sequence initialized to 0 and accessed exclusively via atomic operations.
 unsafe var gFallbackInboxSeq: atomic.I64 = atomic.I64.New(0)
 
 fun BytesToHexLower(bytes: List[U8]) -> String {
@@ -60,6 +61,7 @@ fun BytesToHexLower(bytes: List[U8]) -> String {
 }
 
 fun FallbackInboxBytes() -> List[U8] {
+	// SAFETY: atomic fetch-add on gFallbackInboxSeq is thread-safe across goroutines.
 	let seq = unsafe { gFallbackInboxSeq.FetchAdd(1) } as U64
 	let wall = time.SystemTime.Now().UnixNanos() as U64
 	let mono = time.NowNanos() as U64
