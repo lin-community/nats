@@ -4,6 +4,7 @@
 //! `SUB`, `UNSUB`, `MSG`, `HMSG`, `PING`, `PONG`, `+OK`, `-ERR`) including
 //! `NATS/1.0` headers and arbitrary partial/chunked frame delivery.
 
+import core.mem
 import std.io
 import std.strings
 
@@ -180,7 +181,8 @@ pub fun EncodeConnect(opts: ConnectOptions) -> String {
 pub fun EncodePub(subject: String, replyTo: String, payload: String) -> String ! NatsError {
 	try ValidateSubject("subject", subject, false)
 	try ValidateOptionalSubject("replyTo", replyTo)
-	let sb = StringBuilder.New()
+	let est = 16 + subject.Len() + replyTo.Len() + payload.Len() + (if replyTo.Len() > 0 { 1 } else { 0 })
+	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("PUB ")
 	sb.Append(subject)
 	sb.AppendByte(b' ')
@@ -201,7 +203,8 @@ pub fun EncodeHPub(subject: String, replyTo: String, headers: Headers, payload: 
 	try ValidateOptionalSubject("replyTo", replyTo)
 	let hdrWire = try FormatHeaders(headers)
 	let totalLen = hdrWire.Len() + payload.Len()
-	let sb = StringBuilder.New()
+	let est = 32 + subject.Len() + replyTo.Len() + totalLen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("HPUB ")
 	sb.Append(subject)
 	sb.AppendByte(b' ')
@@ -291,7 +294,8 @@ pub fun EncodeMsg(msg: Message) -> String ! NatsError {
 	try ValidateSubject("subject", msg.subject, false)
 	try ValidateToken("sid", msg.sid)
 	try ValidateOptionalSubject("replyTo", msg.replyTo)
-	let sb = StringBuilder.New()
+	let est = 20 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + msg.payload.Len()
+	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("MSG ")
 	sb.Append(msg.subject)
 	sb.AppendByte(b' ')
@@ -316,7 +320,8 @@ pub fun EncodeHMsg(msg: Message) -> String ! NatsError {
 	let hdrs = msg.headers ?? Headers.New()
 	let hdrWire = try FormatHeaders(hdrs)
 	let totalLen = hdrWire.Len() + msg.payload.Len()
-	let sb = StringBuilder.New()
+	let est = 36 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + totalLen
+	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("HMSG ")
 	sb.Append(msg.subject)
 	sb.AppendByte(b' ')
@@ -409,9 +414,16 @@ def FrameBuffer {
 		}
 		if self.pos >= 4096 && self.pos * 2 >= self.buf.Len() {
 			let rem = self.buf.Len() - self.pos
-			let next = List[U8].WithCapacity(rem)
-			next.AppendSlice(self.buf[self.pos..self.buf.Len()])
-			self.buf = next
+			let pos = self.pos
+			let buf = self.buf
+			// SAFETY: `0 < pos < buf.Len()` and `rem == buf.Len() - pos`; mem.Move handles overlap.
+			fixed (buf) {
+				unsafe {
+					let p = buf.AsPtr() as *U8
+					mem.Move(p, p + pos, rem)
+					buf.SetLen(rem)
+				}
+			}
 			self.pos = 0
 		}
 	}
@@ -459,8 +471,11 @@ def FrameBuffer {
 	/// Reads exactly `n` raw bytes followed by `\r\n`.
 
 	fun ReadExactCrlf(var self, n: I64) -> ?String ! NatsError {
-		let need = n + 2
-		if self.buf.Len() - self.pos < need {
+		if n < 0 {
+			return .Err(NatsError.Protocol("negative NATS payload length"))
+		}
+		let avail = self.buf.Len() - self.pos
+		if avail < 2 || avail - 2 < n {
 			return .Ok(.None)
 		}
 		let end = self.pos + n
