@@ -92,7 +92,9 @@ def NatsError {
 def NatsError: ToString {
 	/// Formats this error with its kind prefix and message.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "nats(" + self.kind.ToString() + ")" }
+		if self.message.Len() == 0 {
+			return "nats(" + self.kind.ToString() + ")"
+		}
 		"nats(" + self.kind.ToString() + "): " + self.message
 	}
 }

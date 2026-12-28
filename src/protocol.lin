@@ -34,12 +34,17 @@ def StrictJsonScanner {
 				self.pos += 1
 				return true
 			}
-			if b < 0x20 as U8 { return false }
+			if b < 0x20 as U8 {
+				return false
+			}
 			if b == b'\\' {
 				self.pos += 1
-				if self.pos >= n { return false }
+				if self.pos >= n {
+					return false
+				}
 				let e = self.src.ByteAt(self.pos)
-				if e == b'"' || e == b'\\' || e == b'/' || e == b'b' || e == b'f' || e == b'n' || e == b'r' || e == b't' {
+				if e == b'"' || e == b'\\' || e == b'/' || e == b'b' || e == b'f' ||
+						e == b'n' || e == b'r' || e == b't' {
 					self.pos += 1
 					continue
 				}
@@ -47,10 +52,14 @@ def StrictJsonScanner {
 					self.pos += 1
 					var k = 0
 					for k < 4 {
-						if self.pos >= n { return false }
+						if self.pos >= n {
+							return false
+						}
 						let h = self.src.ByteAt(self.pos)
-						let isHex = h >= b'0' && h <= b'9' || h >= b'a' && h <= b'f' || h >= b'A' && h <= b'F'
-						if !isHex { return false }
+						let isHex = (h >= b'0' && h <= b'9') || (h >= b'a' && h <= b'f') || (h >= b'A' && h <= b'F')
+						if !isHex {
+							return false
+						}
 						self.pos += 1
 						k += 1
 					}
@@ -68,19 +77,25 @@ def StrictJsonScanner {
 		if self.pos < n && self.src.ByteAt(self.pos) == b'-' {
 			self.pos += 1
 		}
-		if self.pos >= n { return false }
+		if self.pos >= n {
+			return false
+		}
 		let first = self.src.ByteAt(self.pos)
 		if first == b'0' {
 			self.pos += 1
 			if self.pos < n {
 				let nxt = self.src.ByteAt(self.pos)
-				if nxt >= b'0' && nxt <= b'9' { return false }
+				if nxt >= b'0' && nxt <= b'9' {
+					return false
+				}
 			}
 		} else if first >= b'1' && first <= b'9' {
 			self.pos += 1
 			for self.pos < n {
 				let b = self.src.ByteAt(self.pos)
-				if b < b'0' || b > b'9' { break }
+				if b < b'0' || b > b'9' {
+					break
+				}
 				self.pos += 1
 			}
 		} else {
@@ -93,7 +108,9 @@ def StrictJsonScanner {
 			}
 			for self.pos < n {
 				let b = self.src.ByteAt(self.pos)
-				if b < b'0' || b > b'9' { break }
+				if b < b'0' || b > b'9' {
+					break
+				}
 				self.pos += 1
 			}
 		}
@@ -107,7 +124,9 @@ def StrictJsonScanner {
 			}
 			for self.pos < n {
 				let b = self.src.ByteAt(self.pos)
-				if b < b'0' || b > b'9' { break }
+				if b < b'0' || b > b'9' {
+					break
+				}
 				self.pos += 1
 			}
 		}
@@ -116,8 +135,12 @@ def StrictJsonScanner {
 
 	fun ExpectLiteral(var self, lit: String) -> Bool {
 		let n = lit.Len()
-		if self.pos + n > self.src.Len() { return false }
-		if self.src.Slice(self.pos, self.pos + n) != lit { return false }
+		if self.pos + n > self.src.Len() {
+			return false
+		}
+		if self.src.Slice(self.pos, self.pos + n) != lit {
+			return false
+		}
 		self.pos += n
 		true
 	}
@@ -131,17 +154,27 @@ def StrictJsonScanner {
 		}
 		for true {
 			self.SkipWs()
-			if self.pos >= self.src.Len() { return false }
-			if self.src.ByteAt(self.pos) != b'"' { return false }
-			if !self.ParseString() { return false }
+			if self.pos >= self.src.Len() {
+				return false
+			}
+			if self.src.ByteAt(self.pos) != b'"' {
+				return false
+			}
+			if !self.ParseString() {
+				return false
+			}
 			self.SkipWs()
 			if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b':' {
 				return false
 			}
 			self.pos += 1
-			if !self.ParseValue() { return false }
+			if !self.ParseValue() {
+				return false
+			}
 			self.SkipWs()
-			if self.pos >= self.src.Len() { return false }
+			if self.pos >= self.src.Len() {
+				return false
+			}
 			let b = self.src.ByteAt(self.pos)
 			if b == b',' {
 				self.pos += 1
@@ -164,9 +197,13 @@ def StrictJsonScanner {
 			return true
 		}
 		for true {
-			if !self.ParseValue() { return false }
+			if !self.ParseValue() {
+				return false
+			}
 			self.SkipWs()
-			if self.pos >= self.src.Len() { return false }
+			if self.pos >= self.src.Len() {
+				return false
+			}
 			let b = self.src.ByteAt(self.pos)
 			if b == b',' {
 				self.pos += 1
@@ -183,20 +220,38 @@ def StrictJsonScanner {
 
 	fun ParseValue(var self) -> Bool {
 		self.SkipWs()
-		if self.pos >= self.src.Len() { return false }
+		if self.pos >= self.src.Len() {
+			return false
+		}
 		let b = self.src.ByteAt(self.pos)
 		if b == b'{' || b == b'[' {
-			if self.depth >= MAX_JSON_DEPTH { return false }
+			if self.depth >= MAX_JSON_DEPTH {
+				return false
+			}
 			self.depth += 1
-			let ok = if b == b'{' { self.ParseObject() } else { self.ParseArray() }
+			let ok = if b == b'{' {
+				self.ParseObject()
+			} else {
+				self.ParseArray()
+			}
 			self.depth -= 1
 			return ok
 		}
-		if b == b'"' { return self.ParseString() }
-		if b == b't' { return self.ExpectLiteral("true") }
-		if b == b'f' { return self.ExpectLiteral("false") }
-		if b == b'n' { return self.ExpectLiteral("null") }
-		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNumber() }
+		if b == b'"' {
+			return self.ParseString()
+		}
+		if b == b't' {
+			return self.ExpectLiteral("true")
+		}
+		if b == b'f' {
+			return self.ExpectLiteral("false")
+		}
+		if b == b'n' {
+			return self.ExpectLiteral("null")
+		}
+		if b == b'-' || (b >= b'0' && b <= b'9') {
+			return self.ParseNumber()
+		}
 		false
 	}
 }
@@ -204,8 +259,12 @@ def StrictJsonScanner {
 fun IsStrictJsonObject(raw: String) -> Bool {
 	var sc = StrictJsonScanner{ src: raw; pos: 0; depth: 0 }
 	sc.SkipWs()
-	if sc.pos >= raw.Len() || raw.ByteAt(sc.pos) != b'{' { return false }
-	if !sc.ParseValue() { return false }
+	if sc.pos >= raw.Len() || raw.ByteAt(sc.pos) != b'{' {
+		return false
+	}
+	if !sc.ParseValue() {
+		return false
+	}
 	sc.SkipWs()
 	sc.pos == raw.Len()
 }
@@ -333,7 +392,9 @@ fun HasCrOrLf(s: String) -> Bool {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == b'\r' || b == b'\n' { return true }
+		if b == b'\r' || b == b'\n' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -477,7 +538,9 @@ pub fun ParseHeaders(raw: String) -> Headers ! NatsError {
 		}
 		let key = line.Slice(0, colon).Trim()
 		let val = line.Slice(colon + 1, line.Len()).Trim()
-		if key.Len() == 0 { return .Err(NatsError.Protocol("empty NATS header key")) }
+		if key.Len() == 0 {
+			return .Err(NatsError.Protocol("empty NATS header key"))
+		}
 		headers.Add(key, val)
 		pos = lineEnd + 2
 	}
@@ -511,7 +574,7 @@ pub struct ServerInfo {
 	pub rawJson: String
 }
 
-fun JsonStrList(doc: json.JsonValue, key: String) -> List[String] {
+fun JsonStrList(doc: json.Value, key: String) -> List[String] {
 	let out: List[String] = []
 	for item in doc.GetArr(key) ?? [] {
 		if let .Str(s) = item {
@@ -554,7 +617,7 @@ def ServerInfo {
 		if !IsStrictJsonObject(trimmed) {
 			return .Err(NatsError.Protocol("INFO payload is not valid JSON"))
 		}
-		let doc = match json.JsonValue.Parse(trimmed) {
+		let doc = match json.Value.Parse(trimmed) {
 			.Ok(v) => v
 			.Err(_) => return .Err(NatsError.Protocol("failed to parse INFO JSON object"))
 		}
@@ -624,7 +687,7 @@ def ConnectOptions {
 	/// Serializes these options into a compact JSON object for `CONNECT`.
 
 	pub fun ToJson(self) -> String {
-		let entries: Map[String, json.JsonValue] = [:]
+		let entries: Map[String, json.Value] = [:]
 		entries.Set("verbose", .Bool(self.verbose))
 		entries.Set("pedantic", .Bool(self.pedantic))
 		entries.Set("tls_required", .Bool(self.tlsRequired))
@@ -646,7 +709,7 @@ def ConnectOptions {
 		entries.Set("echo", .Bool(self.echo))
 		entries.Set("headers", .Bool(self.headers))
 		entries.Set("no_responders", .Bool(self.noResponders))
-		let obj = json.JsonValue.Obj(entries)
+		let obj = json.Value.Obj(entries)
 		obj.Stringify()
 	}
 
@@ -660,7 +723,7 @@ def ConnectOptions {
 		if !IsStrictJsonObject(trimmed) {
 			return .Err(NatsError.Protocol("CONNECT payload is not valid JSON"))
 		}
-		let doc = match json.JsonValue.Parse(trimmed) {
+		let doc = match json.Value.Parse(trimmed) {
 			.Ok(v) => v
 			.Err(_) => return .Err(NatsError.Protocol("failed to parse CONNECT JSON object"))
 		}

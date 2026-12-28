@@ -28,12 +28,12 @@ fun BenchPayloadBytes(size: I64) -> List[U8] {
 fun BenchEncodePub1KB(b: ^testing.Bench) {
 	let payload = BenchPayloadString(1024)
 	b.SetBytes(1024)
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodePub("bench.subject", "", payload) {
 			.Ok(wire) => b.Keep(wire.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -44,12 +44,12 @@ fun BenchEncodeHPubHeaders1KB(b: ^testing.Bench) {
 	hdrs.Add("X-Source", "nats-bench")
 	hdrs.Add("X-Priority", "high")
 	b.SetBytes(1024)
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeHPub("bench.subject", "bench.reply", hdrs, payload) {
 			.Ok(wire) => b.Keep(wire.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -58,14 +58,14 @@ fun BenchDecodeMsg1KB(b: ^testing.Bench) {
 	let frame = "MSG bench.subject 1 1024\r\n" + payload + "\r\n"
 	let dec = box Decoder.New()
 	b.SetBytes(frame.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*dec).Clear()
 		(*dec).FeedString(frame)
 		match (*dec).DecodeNext() {
 			.Ok(.Some(.Msg(m))) => b.Keep(m.payload.Len())
 			_ => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -73,17 +73,18 @@ fun BenchDecodeHMsgHeaders1KB(b: ^testing.Bench) {
 	let payload = BenchPayloadString(1024)
 	let hdrText = "NATS/1.0\r\nX-Trace-Id: trace-1234567890abcdef\r\nX-Source: nats-bench\r\nX-Priority: high\r\n\r\n"
 	let total = hdrText.Len() + payload.Len()
-	let frame = "HMSG bench.subject 1 " + hdrText.Len().ToString() + " " + total.ToString() + "\r\n" + hdrText + payload + "\r\n"
+	let frame = "HMSG bench.subject 1 " + hdrText.Len().ToString() + " " + total.ToString() + "\r\n" +
+		hdrText + payload + "\r\n"
 	let dec = box Decoder.New()
 	b.SetBytes(frame.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*dec).Clear()
 		(*dec).FeedString(frame)
 		match (*dec).DecodeNext() {
 			.Ok(.Some(.HMsg(m))) => b.Keep(m.payload.Len())
 			_ => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -99,7 +100,7 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -110,7 +111,9 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(got) => got
 				.Err(_) => return false
 			}
-			if n == 0 { return true }
+			if n == 0 {
+				return true
+			}
 			match tr.WriteString(String.FromBytes(echo.AsSlice())) {
 				.Ok(_) => {}
 				.Err(_) => return false
@@ -122,10 +125,10 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		.Ok(c) => c
 		.Err(_) => panic "nats bench: connect failed"
 	}
-	var tr = Transport.Plain(clientTcp)
+	let tr = Transport.Plain(clientTcp)
 	let readBuf: List[U8] = List[U8].WithCapacity(2048)
 	b.SetBytes(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		match tr.WriteAll(payload.AsSlice()) {
 			.Ok(_) => {}
 			.Err(_) => b.Keep(false)
@@ -137,11 +140,13 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(v) => v
 				.Err(_) => 0
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			got += n
 		}
 		b.Keep(got)
-	})
+	}
 	tr.Close()
 	listener.Close()
 	_ = serverTask.Join()

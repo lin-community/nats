@@ -5,7 +5,7 @@ import std.testing
 
 @Test
 fun TestEncodeDecodeInfo(t: ^testing.Test) {
-	let rawJson = "{\"server_id\":\"NATS1\",\"server_name\":\"demo\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"auth_required\":false,\"tls_required\":false,\"client_id\":42,\"client_ip\":\"127.0.0.1\",\"nonce\":\"abc123\",\"jetstream\":true,\"connect_urls\":[\"127.0.0.1:4222\",\"127.0.0.1:4223\"]}"
+	let rawJson = #"{"server_id":"NATS1","server_name":"demo","version":"2.10.0","proto":1,"host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576,"auth_required":false,"tls_required":false,"client_id":42,"client_ip":"127.0.0.1","nonce":"abc123","jetstream":true,"connect_urls":["127.0.0.1:4222","127.0.0.1:4223"]}"#
 	let wire = EncodeInfo(rawJson)
 	t.Equal(wire, "INFO " + rawJson + "\r\n")
 
@@ -129,7 +129,7 @@ fun TestEncodeDecodeHPub(t: ^testing.Test) {
 	}
 
 	// HPUB without replyTo and empty payload
-	var statusHdrs = Headers.WithStatus("503", "No Responders")
+	let statusHdrs = Headers.WithStatus("503", "No Responders")
 	let w2 = EncodeHPub("svc.empty", "", statusHdrs, "").Ok() ?? ""
 	match DecodeClientOp(w2) {
 		.Ok(.HPub{ subject: s; replyTo: r; headers: h; payload: p }) => {
@@ -307,7 +307,7 @@ fun TestEncodeDecodeControlOps(t: ^testing.Test) {
 fun TestStreamingPartialAndChunkedFrames(t: ^testing.Test) {
 	var hdrs = Headers.New()
 	hdrs.Add("K", "V")
-	let wire = EncodeInfo("{\"server_id\":\"S1\"}") + EncodeOk() + (EncodeMsg(Message{
+	let wire = EncodeInfo(#"{"server_id":"S1"}"#) + EncodeOk() + (EncodeMsg(Message{
 		subject: "a.b"
 		sid: "1"
 		replyTo: ""
@@ -371,7 +371,10 @@ fun TestStreamingPartialAndChunkedFrames(t: ^testing.Test) {
 	})
 
 	// Feed 1 byte at a time into ClientDecoder
-	let cwire = EncodeConnect(ConnectOptions.Default()) + (EncodeSub("s.1", "q1", "1").Ok() ?? "") + (EncodePub("s.1", "", "abc").Ok() ?? "") + (EncodeHPub("s.1", "r", hdrs, "xyz").Ok() ?? "") + (EncodeUnsub("1", .Some(2)).Ok() ?? "") + EncodePing() + EncodePong()
+	let cwire = EncodeConnect(ConnectOptions.Default()) + (EncodeSub("s.1", "q1", "1").Ok() ?? "") +
+		(EncodePub("s.1", "", "abc").Ok() ?? "") +
+		(EncodeHPub("s.1", "r", hdrs, "xyz").Ok() ?? "") + (EncodeUnsub("1", .Some(2)).Ok() ?? "") +
+		EncodePing() + EncodePong()
 	var cdec = ClientDecoder.New()
 	let cops: List[ClientOp] = []
 	var j = 0
@@ -401,7 +404,9 @@ struct ChunkReader {
 
 def ChunkReader: io.Reader {
 	pub fun Read(var self, dst: List[U8], maxBytes: I64) -> I64 ! io.IoError {
-		if self.pos >= self.data.Len() { return .Ok(0) }
+		if self.pos >= self.data.Len() {
+			return .Ok(0)
+		}
 		var n = self.step
 		if maxBytes < n {
 			n = maxBytes
@@ -595,7 +600,7 @@ fun TestCodecErrorCases(t: ^testing.Test) {
 		.Ok(.Info(_)) => true
 		_ => false
 	})
-	let deepJson = "{\"a\":" + "[".Repeat(80) + "0" + "]".Repeat(80) + "}"
+	let deepJson = #"{"a":"# + "[".Repeat(80) + "0" + "]".Repeat(80) + "}"
 	t.Assert(match DecodeServerOp("INFO " + deepJson + "\r\n") {
 		.Err(e) => e.kind == .Protocol
 		_ => false

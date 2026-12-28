@@ -34,7 +34,13 @@ fun TransportTlsIoError(msg: String) -> io.IoError {
 /// may supply a custom CA bundle (for private deployments or loopback tests);
 /// an empty value uses the system roots. Returns `.Err` on any handshake or
 /// verification failure — never downgrades to plaintext.
-pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> tls.TlsStream ! String {
+pub fun TlsHandshake(
+	tcp: net.TcpStream,
+	serverName: String,
+	rootCaPem: String,
+	readTimeoutMs: I64,
+	writeTimeoutMs: I64,
+) -> tls.TlsStream ! String {
 	var cfg = tls.TlsClientConfig.Default()
 	cfg.insecureSkipVerify = false
 	cfg.serverName = serverName
@@ -71,7 +77,9 @@ def Transport {
 		if max < 0 {
 			return .Err(io.IoError.New(.InvalidInput, "nats: negative read limit"))
 		}
-		if max == 0 { return .Ok(0) }
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0
@@ -85,7 +93,9 @@ def Transport {
 				*self = .Tls(s)
 				match res {
 					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .Ok(0) }
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
@@ -100,7 +110,9 @@ def Transport {
 	/// Plaintext TCP loops `TcpStream.Write` directly over zero-copy `Slice[U8]`
 	/// chunks (no heap allocation); TLS encrypts through `TlsStream.WriteAll`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0
@@ -116,7 +128,9 @@ def Transport {
 							off += n
 						}
 						.Err(e) => {
-							if e.kind == .Interrupted { continue }
+							if e.kind == .Interrupted {
+								continue
+							}
 							*self = .Plain(s)
 							return .Err(e)
 						}
@@ -144,7 +158,9 @@ def Transport {
 	/// Plaintext TCP uses `io.WriteAll[net.TcpStream]` directly over the string's
 	/// byte view (zero-copy); TLS encrypts through `TlsStream.WriteString`.
 	pub fun WriteString(var self, text: String) -> Unit ! io.IoError {
-		if text.Len() == 0 { return .Ok(.()) }
+		if text.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0

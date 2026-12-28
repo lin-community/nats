@@ -17,10 +17,14 @@ fun IsControlOrSpace(b: U8) -> Bool {
 }
 
 fun IsValidToken(s: String) -> Bool {
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var i = 0
 	for i < s.Len() {
-		if IsControlOrSpace(s.ByteAt(i)) { return false }
+		if IsControlOrSpace(s.ByteAt(i)) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -29,24 +33,38 @@ fun IsValidToken(s: String) -> Bool {
 /// Validates a NATS subject (dot-separated non-empty tokens, no control/whitespace).
 /// Wildcards `*` and `>` (as whole tokens, `>` only last) are allowed only when `allowWildcards` is true.
 fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var tokenLen = 0
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'.' {
-			if tokenLen == 0 { return false }
+			if tokenLen == 0 {
+				return false
+			}
 			tokenLen = 0
 			i += 1
 			continue
 		}
-		if IsControlOrSpace(b) { return false }
+		if IsControlOrSpace(b) {
+			return false
+		}
 		if b == b'*' || b == b'>' {
-			if !allowWildcards { return false }
+			if !allowWildcards {
+				return false
+			}
 			// Wildcard must occupy an entire token (next byte is '.' or end, previous tokenLen is 0).
-			if tokenLen != 0 { return false }
-			if i + 1 < s.Len() && s.ByteAt(i + 1) != b'.' { return false }
-			if b == b'>' && i + 1 < s.Len() { return false }
+			if tokenLen != 0 {
+				return false
+			}
+			if i + 1 < s.Len() && s.ByteAt(i + 1) != b'.' {
+				return false
+			}
+			if b == b'>' && i + 1 < s.Len() {
+				return false
+			}
 		}
 		tokenLen += 1
 		i += 1
@@ -62,7 +80,9 @@ fun ValidateToken(name: String, value: String) -> Unit ! NatsError {
 }
 
 fun ValidateOptionalToken(name: String, value: String) -> Unit ! NatsError {
-	if value.Len() == 0 { return .Ok(.()) }
+	if value.Len() == 0 {
+		return .Ok(.())
+	}
 	ValidateToken(name, value)
 }
 
@@ -74,7 +94,9 @@ fun ValidateSubject(name: String, value: String, allowWildcards: Bool) -> Unit !
 }
 
 fun ValidateOptionalSubject(name: String, value: String) -> Unit ! NatsError {
-	if value.Len() == 0 { return .Ok(.()) }
+	if value.Len() == 0 {
+		return .Ok(.())
+	}
 	ValidateSubject(name, value, false)
 }
 
@@ -86,10 +108,14 @@ fun ValidateQueueGroup(value: String) -> Unit ! NatsError {
 }
 
 fun ParseStrictNonNegI64(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var i = 0
 	for i < s.Len() {
-		if !s.ByteAt(i).IsAsciiDigit() { return .None }
+		if !s.ByteAt(i).IsAsciiDigit() {
+			return .None
+		}
 		i += 1
 	}
 	I64.Parse(s)
@@ -103,7 +129,9 @@ fun SplitFields(s: String) -> List[String] {
 		for i < n && (s.ByteAt(i) == b' ' || s.ByteAt(i) == b'\t') {
 			i += 1
 		}
-		if i >= n { break }
+		if i >= n {
+			break
+		}
 		let start = i
 		for i < n && s.ByteAt(i) != b' ' && s.ByteAt(i) != b'\t' {
 			i += 1
@@ -353,17 +381,23 @@ def FrameBuffer {
 	}
 
 	fun Feed(var self, data: Slice[U8]) {
-		if data.Len() == 0 { return }
+		if data.Len() == 0 {
+			return
+		}
 		self.buf.AppendSlice(data)
 	}
 
 	fun FeedString(var self, s: String) {
-		if s.Len() == 0 { return }
+		if s.Len() == 0 {
+			return
+		}
 		self.buf.AppendSlice(s.Bytes())
 	}
 
 	fun FeedBytes(var self, data: List[U8]) {
-		if data.Len() == 0 { return }
+		if data.Len() == 0 {
+			return
+		}
 		self.buf.AppendSlice(data.AsSlice())
 	}
 
@@ -383,7 +417,9 @@ def FrameBuffer {
 	}
 
 	fun BytesToStr(self, start: I64, end: I64) -> String {
-		if end <= start { return "" }
+		if end <= start {
+			return ""
+		}
 		String.FromBytes(self.buf[start..end])
 	}
 
@@ -399,7 +435,9 @@ def FrameBuffer {
 				if i - self.pos > MAX_CONTROL_LINE_BYTES {
 					return .Err(NatsError.Protocol("NATS control line exceeds maximum length"))
 				}
-				if i + 1 >= total { return .Ok(.None) }
+				if i + 1 >= total {
+					return .Ok(.None)
+				}
 				if self.buf[i + 1] != b'\n' {
 					return .Err(NatsError.Protocol("expected LF after CR in NATS control line"))
 				}
@@ -422,7 +460,9 @@ def FrameBuffer {
 
 	fun ReadExactCrlf(var self, n: I64) -> ?String ! NatsError {
 		let need = n + 2
-		if self.buf.Len() - self.pos < need { return .Ok(.None) }
+		if self.buf.Len() - self.pos < need {
+			return .Ok(.None)
+		}
 		let end = self.pos + n
 		if self.buf[end] != b'\r' || self.buf[end + 1] != b'\n' {
 			return .Err(NatsError.Protocol("missing CRLF terminator after NATS payload"))
@@ -486,7 +526,9 @@ def Decoder {
 	/// - Returns `.Err(e)` if the buffered frame violates the NATS protocol.
 
 	pub fun DecodeNext(var self) -> ?ServerOp ! NatsError {
-		if self.fb.Buffered() == 0 { return .Ok(.None) }
+		if self.fb.Buffered() == 0 {
+			return .Ok(.None)
+		}
 		let startPos = self.fb.pos
 		match self.ParseServerOp() {
 			.Ok(opt) => match opt {
@@ -527,7 +569,9 @@ def Decoder {
 					}
 				}
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(NatsError.Io(e.ToString()))
 				}
 			}
@@ -565,13 +609,19 @@ def Decoder {
 			}
 			return .Ok(.Some(ServerOp.Ok))
 		}
-		if kw == "-ERR" { return .Ok(.Some(ServerOp.Err(UnquoteErrMessage(rest)))) }
+		if kw == "-ERR" {
+			return .Ok(.Some(ServerOp.Err(UnquoteErrMessage(rest))))
+		}
 		if kw == "INFO" {
 			let info = try ServerInfo.ParseJson(rest)
 			return .Ok(.Some(ServerOp.Info(info)))
 		}
-		if kw == "MSG" { return self.ParseMsg(rest) }
-		if kw == "HMSG" { return self.ParseHMsg(rest) }
+		if kw == "MSG" {
+			return self.ParseMsg(rest)
+		}
+		if kw == "HMSG" {
+			return self.ParseHMsg(rest)
+		}
 
 		.Err(NatsError.Protocol("unknown NATS server operation: " + kw))
 	}
@@ -584,7 +634,11 @@ def Decoder {
 		let subject = fields[0]
 		let sid = fields[1]
 		let replyTo = if fields.Len() == 4 { fields[2] } else { "" }
-		let lenStr = if fields.Len() == 4 { fields[3] } else { fields[2] }
+		let lenStr = if fields.Len() == 4 {
+			fields[3]
+		} else {
+			fields[2]
+		}
 		let payloadLen = match ParseStrictNonNegI64(lenStr) {
 			.Some(n) => n
 			.None => return .Err(NatsError.Protocol("invalid MSG payload length: " + lenStr))
@@ -613,8 +667,16 @@ def Decoder {
 		let subject = fields[0]
 		let sid = fields[1]
 		let replyTo = if fields.Len() == 5 { fields[2] } else { "" }
-		let hdrLenStr = if fields.Len() == 5 { fields[3] } else { fields[2] }
-		let totalLenStr = if fields.Len() == 5 { fields[4] } else { fields[3] }
+		let hdrLenStr = if fields.Len() == 5 {
+			fields[3]
+		} else {
+			fields[2]
+		}
+		let totalLenStr = if fields.Len() == 5 {
+			fields[4]
+		} else {
+			fields[3]
+		}
 		let hdrLen = match ParseStrictNonNegI64(hdrLenStr) {
 			.Some(n) => n
 			.None => return .Err(NatsError.Protocol("invalid HMSG header length: " + hdrLenStr))
@@ -697,7 +759,9 @@ def ClientDecoder {
 	/// Attempts to decode the next complete `ClientOp` frame from the buffer.
 
 	pub fun DecodeNext(var self) -> ?ClientOp ! NatsError {
-		if self.fb.Buffered() == 0 { return .Ok(.None) }
+		if self.fb.Buffered() == 0 {
+			return .Ok(.None)
+		}
 		let startPos = self.fb.pos
 		match self.ParseClientOp() {
 			.Ok(opt) => match opt {
@@ -752,7 +816,11 @@ def ClientDecoder {
 			}
 			let subject = fields[0]
 			let queueGroup = if fields.Len() == 3 { fields[1] } else { "" }
-			let sid = if fields.Len() == 3 { fields[2] } else { fields[1] }
+			let sid = if fields.Len() == 3 {
+				fields[2]
+			} else {
+				fields[1]
+			}
 			return .Ok(.Some(ClientOp.Sub{ subject: subject; queueGroup: queueGroup; sid: sid }))
 		}
 		if kw == "UNSUB" {
@@ -771,8 +839,12 @@ def ClientDecoder {
 			}
 			return .Ok(.Some(ClientOp.Unsub{ sid: sid; maxMsgs: maxMsgs }))
 		}
-		if kw == "PUB" { return self.ParsePub(rest) }
-		if kw == "HPUB" { return self.ParseHPub(rest) }
+		if kw == "PUB" {
+			return self.ParsePub(rest)
+		}
+		if kw == "HPUB" {
+			return self.ParseHPub(rest)
+		}
 
 		.Err(NatsError.Protocol("unknown NATS client operation: " + kw))
 	}
@@ -784,7 +856,11 @@ def ClientDecoder {
 		}
 		let subject = fields[0]
 		let replyTo = if fields.Len() == 3 { fields[1] } else { "" }
-		let lenStr = if fields.Len() == 3 { fields[2] } else { fields[1] }
+		let lenStr = if fields.Len() == 3 {
+			fields[2]
+		} else {
+			fields[1]
+		}
 		let payloadLen = match ParseStrictNonNegI64(lenStr) {
 			.Some(n) => n
 			.None => return .Err(NatsError.Protocol("invalid PUB payload length: " + lenStr))
@@ -806,8 +882,16 @@ def ClientDecoder {
 		}
 		let subject = fields[0]
 		let replyTo = if fields.Len() == 4 { fields[1] } else { "" }
-		let hdrLenStr = if fields.Len() == 4 { fields[2] } else { fields[1] }
-		let totalLenStr = if fields.Len() == 4 { fields[3] } else { fields[2] }
+		let hdrLenStr = if fields.Len() == 4 {
+			fields[2]
+		} else {
+			fields[1]
+		}
+		let totalLenStr = if fields.Len() == 4 {
+			fields[3]
+		} else {
+			fields[2]
+		}
 		let hdrLen = match ParseStrictNonNegI64(hdrLenStr) {
 			.Some(n) => n
 			.None => return .Err(NatsError.Protocol("invalid HPUB header length: " + hdrLenStr))
