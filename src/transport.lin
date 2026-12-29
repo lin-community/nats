@@ -153,6 +153,32 @@ def Transport {
 		}
 	}
 
+	/// Writes multiple byte slices in order using zero-copy vectored I/O (`writev`) on plain TCP
+	/// and sequential zero-concatenation writes on TLS transports.
+	pub fun WriteVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+		if bufs.Len() == 0 {
+			return .Ok(.())
+		}
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				let res = s.WriteAllVectored(bufs)
+				*self = .Plain(s)
+				res
+			}
+			_ => {
+				var i: I64 = 0
+				for i < bufs.Len() {
+					if bufs[i].Len() > 0 {
+						try self.WriteAll(bufs[i])
+					}
+					i += 1
+				}
+				.Ok(.())
+			}
+		}
+	}
+
 	/// Writes all bytes of a `String` wire frame to the transport.
 	///
 	/// Plaintext TCP uses `io.WriteAll[net.TcpStream]` directly over the string's

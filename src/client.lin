@@ -329,6 +329,28 @@ def Client {
 	/// Publishes `payload` to `subject` with a `replyTo` subject (`PUB <subject> <replyTo> <#bytes>`).
 
 	pub fun PublishRequest(var self, subject: String, replyTo: String, payload: String) -> Unit ! NatsError {
+		if payload.Len() >= 256 {
+			try ValidateSubject("subject", subject, false)
+			try ValidateOptionalSubject("replyTo", replyTo)
+			let sb = StringBuilder.WithCapacity(24 + subject.Len() + replyTo.Len())
+			sb.Append("PUB ")
+			sb.Append(subject)
+			sb.AppendByte(b' ')
+			if replyTo.Len() > 0 {
+				sb.Append(replyTo)
+				sb.AppendByte(b' ')
+			}
+			sb.AppendI64(payload.Len())
+			sb.Append("\r\n")
+			let hdr = sb.Build()
+			let crlf: Array[U8, 2] = [b'\r', b'\n']
+			let bufs: Array[Slice[U8], 3] = [hdr.Bytes(), payload.Bytes(), crlf.AsSlice()]
+			try self.SendVectored(bufs[0..3])
+			if self.verbose {
+				try self.WaitForOk()
+			}
+			return .Ok(.())
+		}
 		let wire = try EncodePub(subject, replyTo, payload)
 		try self.SendAll(wire)
 		if self.verbose {
@@ -352,6 +374,33 @@ def Client {
 		headers: Headers,
 		payload: String,
 	) -> Unit ! NatsError {
+		if payload.Len() >= 256 {
+			try ValidateSubject("subject", subject, false)
+			try ValidateOptionalSubject("replyTo", replyTo)
+			let hdrWire = try FormatHeaders(headers)
+			let totalLen = hdrWire.Len() + payload.Len()
+			let sb = StringBuilder.WithCapacity(32 + subject.Len() + replyTo.Len() + hdrWire.Len())
+			sb.Append("HPUB ")
+			sb.Append(subject)
+			sb.AppendByte(b' ')
+			if replyTo.Len() > 0 {
+				sb.Append(replyTo)
+				sb.AppendByte(b' ')
+			}
+			sb.AppendI64(hdrWire.Len())
+			sb.AppendByte(b' ')
+			sb.AppendI64(totalLen)
+			sb.Append("\r\n")
+			sb.Append(hdrWire)
+			let hdr = sb.Build()
+			let crlf: Array[U8, 2] = [b'\r', b'\n']
+			let bufs: Array[Slice[U8], 3] = [hdr.Bytes(), payload.Bytes(), crlf.AsSlice()]
+			try self.SendVectored(bufs[0..3])
+			if self.verbose {
+				try self.WaitForOk()
+			}
+			return .Ok(.())
+		}
 		let wire = try EncodeHPub(subject, replyTo, headers, payload)
 		try self.SendAll(wire)
 		if self.verbose {
@@ -552,6 +601,16 @@ def Client {
 			return .Err(NatsError.Closed("connection is closed"))
 		}
 		match self.transport.WriteString(payload) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(NatsError.Io(e.ToString()))
+		}
+	}
+
+	fun SendVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! NatsError {
+		if self.closed {
+			return .Err(NatsError.Closed("connection is closed"))
+		}
+		match self.transport.WriteVectored(bufs) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(NatsError.Io(e.ToString()))
 		}

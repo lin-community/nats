@@ -543,6 +543,84 @@ pub fun EncodeNatsPingShared() -> smart_socket.SharedBytes {
 	smart_socket.SharedBytes.FromString("PING\r\n")
 }
 
+/// Sends a `PUB` command via zero-copy 3-segment vectored I/O
+/// (`[PUB <subject> [reply] <len>\r\n, payload, \r\n]`) without copying `payload`.
+pub fun WriteNatsPubVectored(
+	session: smart_socket.Session,
+	subject: String,
+	replyTo: String,
+	var payload: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let sb = StringBuilder.WithCapacity(24 + subject.Len() + replyTo.Len())
+	sb.Append("PUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(payload.Len())
+	sb.Append("\r\n")
+	let hdrStr = sb.Build()
+	let hdr = List[U8].WithCapacity(hdrStr.Len())
+	hdr.AppendSlice(hdrStr.Bytes())
+	let tail: List[U8] = [b'\r', b'\n']
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payload.Len() > 0 {
+		segs.Push(.Owned(payload))
+	}
+	segs.Push(.Owned(tail))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Sends an `HPUB` command via zero-copy 3-segment vectored I/O
+/// (`[HPUB ... \r\n<headers>, payload, \r\n]`) without copying `payload`.
+pub fun WriteNatsHPubVectored(
+	session: smart_socket.Session,
+	subject: String,
+	replyTo: String,
+	headers: Headers,
+	var payload: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let hdrWire = try FormatHeaders(headers)
+	let totalLen = hdrWire.Len() + payload.Len()
+	let sb = StringBuilder.WithCapacity(32 + subject.Len() + replyTo.Len() + hdrWire.Len())
+	sb.Append("HPUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(hdrWire.Len())
+	sb.AppendByte(b' ')
+	sb.AppendI64(totalLen)
+	sb.Append("\r\n")
+	sb.Append(hdrWire)
+	let hdrStr = sb.Build()
+	let hdr = List[U8].WithCapacity(hdrStr.Len())
+	hdr.AppendSlice(hdrStr.Bytes())
+	let tail: List[U8] = [b'\r', b'\n']
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payload.Len() > 0 {
+		segs.Push(.Owned(payload))
+	}
+	segs.Push(.Owned(tail))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
 /// Enqueues a pre-encoded `SharedBytes` NATS wire payload onto `session` with zero copies.
 pub fun WriteNatsShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! NatsError {
 	match session.WriteShared(shared) {
@@ -791,6 +869,15 @@ def SmartNatsClient {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapSocketError(e))
 		}
+	}
+
+	/// Takes ownership of `payload` and sends a `PUB` command via zero-copy `WriteVectoredSegments`.
+	pub fun SendPubVectored(self, subject: String, replyTo: String, var payload: List[U8]) -> Unit ! NatsError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(NatsError.Closed("nats smart-client not connected"))
+		}
+		WriteNatsPubVectored(sess, subject, replyTo, var payload)
 	}
 
 	/// Enqueues a pre-encoded `SharedBytes` NATS payload or batch with zero copies.
