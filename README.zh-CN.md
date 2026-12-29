@@ -19,7 +19,11 @@
   - 对服务端 `PING` 自动回复 `PONG`，并在 `Flush` / `NextMsgFor` 期间以 FIFO 方式缓冲交错到达的消息。
   - 通过 `net.Resolve` + `TcpStream.ConnectWith` 支持 IPv4 与 IPv6 连接。
 - **纯 Lin 边界**
-  - 仅依赖标准库与纯 Lin 包 `lin-community/tls`；提供完整的离线测试套件，含进程内回环 TCP 与 TLS 1.3 Mock NATS 服务端测试。
+  - 仅依赖标准库与纯 Lin 包 `lin-community/tls`、`lin-community/smart-socket`；提供完整的离线测试套件，含进程内回环 TCP 与 TLS 1.3 Mock NATS 服务端测试。
+- **`smart-socket ^0.2.3` 高性能传输适配器**（`src/smart_transport.lin`，`@file:When(BuildTarget.HAS_NET)`）
+  - `NatsServerProtocol`（`Protocol[ServerOp]`）与 `NatsClientProtocol`（`Protocol[ClientOp]`），基于 `ReadBuffer` SIMD `\r\n` 扫描与零拷贝载荷探测。
+  - 提供基于 `SharedBytes` 的零拷贝 `PUB`/`HPUB`/`MSG` 编码、批量合并与多会话扇出广播（`EncodeNatsPubShared`、`EncodeNatsHPubShared`、`EncodeNatsMsgShared`、`EncodeNatsBatchShared`、`BroadcastNatsShared`）。
+  - 内置空闲 `PING\r\n` 心跳插件（`NatsHeartbeatPlugin` / `NatsServerHeartbeatPlugin`）、有界背压配置（`SmartTransportOptions`）、TLS 1.3 `CustomTransport` 钩子（`WrapTlsCustomTransport`、`WithNatsTlsServer`）及 `SmartNatsServer` / `SmartNatsClient`。
 
 ## 近期变更（`0.1.3`）
 

@@ -19,7 +19,11 @@ Pure-Lin NATS text protocol client library built on `std.net` and `lin-community
   - Automatic `PONG` response to server-initiated `PING` frames and FIFO buffering of interleaved messages during `Flush` / `NextMsgFor`.
   - IPv4 and IPv6 loopback/remote connections via `net.Resolve` + `TcpStream.ConnectWith`.
 - **Pure-Lin Boundary**
-  - Pure Lin packages only (`std` + pure-Lin `lin-community/tls`); full offline test suite including in-process loopback TCP and TLS 1.3 mock NATS server tests.
+  - Pure Lin packages only (`std` + pure-Lin `lin-community/tls` + `lin-community/smart-socket`); full offline test suite including in-process loopback TCP and TLS 1.3 mock NATS server tests.
+- **`smart-socket ^0.2.3` High-Performance Transport Adapter** (`src/smart_transport.lin`, `@file:When(BuildTarget.HAS_NET)`)
+  - `NatsServerProtocol` (`Protocol[ServerOp]`) and `NatsClientProtocol` (`Protocol[ClientOp]`) using SIMD `ReadBuffer` `\r\n` scanning and zero-copy payload probing.
+  - Immutable `SharedBytes` zero-copy `PUB`/`HPUB`/`MSG` encoding, batching, and multi-session fan-out (`EncodeNatsPubShared`, `EncodeNatsHPubShared`, `EncodeNatsMsgShared`, `EncodeNatsBatchShared`, `BroadcastNatsShared`).
+  - Idle `PING\r\n` heartbeat plugins (`NatsHeartbeatPlugin` / `NatsServerHeartbeatPlugin`), bounded backpressure (`SmartTransportOptions`), TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithNatsTlsServer`), and `SmartNatsServer` / `SmartNatsClient`.
 
 ## Recent Changes (`0.1.3`)
 
