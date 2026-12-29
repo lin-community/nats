@@ -13,17 +13,20 @@ const MAX_CONTROL_LINE_BYTES: I64 = 4096
 const MAX_HEADER_BYTES: I64 = 65536
 const DEFAULT_READ_CHUNK: I64 = 4096
 
+@Inline
+@NoGC
 fun IsControlOrSpace(b: U8) -> Bool {
 	b <= 0x20 as U8 || b == 0x7F as U8
 }
 
-fun IsValidToken(s: String) -> Bool {
-	if s.Len() == 0 {
+@NoGC
+fun IsValidTokenSlice(raw: Slice[U8], start: I64, end: I64) -> Bool {
+	if end <= start {
 		return false
 	}
-	var i = 0
-	for i < s.Len() {
-		if IsControlOrSpace(s.ByteAt(i)) {
+	var i = start
+	for i < end {
+		if IsControlOrSpace(raw[i]) {
 			return false
 		}
 		i += 1
@@ -31,16 +34,20 @@ fun IsValidToken(s: String) -> Bool {
 	true
 }
 
-/// Validates a NATS subject (dot-separated non-empty tokens, no control/whitespace).
-/// Wildcards `*` and `>` (as whole tokens, `>` only last) are allowed only when `allowWildcards` is true.
-fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
-	if s.Len() == 0 {
+fun IsValidToken(s: String) -> Bool {
+	let raw = s.Bytes()
+	IsValidTokenSlice(raw, 0, raw.Len())
+}
+
+@NoGC
+fun IsValidSubjectSlice(raw: Slice[U8], start: I64, end: I64, allowWildcards: Bool) -> Bool {
+	if end <= start {
 		return false
 	}
-	var tokenLen = 0
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	var tokenLen: I64 = 0
+	var i = start
+	for i < end {
+		let b = raw[i]
 		if b == b'.' {
 			if tokenLen == 0 {
 				return false
@@ -56,14 +63,13 @@ fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
 			if !allowWildcards {
 				return false
 			}
-			// Wildcard must occupy an entire token (next byte is '.' or end, previous tokenLen is 0).
 			if tokenLen != 0 {
 				return false
 			}
-			if i + 1 < s.Len() && s.ByteAt(i + 1) != b'.' {
+			if i + 1 < end && raw[i + 1] != b'.' {
 				return false
 			}
-			if b == b'>' && i + 1 < s.Len() {
+			if b == b'>' && i + 1 < end {
 				return false
 			}
 		}
@@ -71,6 +77,55 @@ fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
 		i += 1
 	}
 	tokenLen > 0
+}
+
+/// Validates a NATS subject (dot-separated non-empty tokens, no control/whitespace).
+/// Wildcards `*` and `>` (as whole tokens, `>` only last) are allowed only when `allowWildcards` is true.
+fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
+	let raw = s.Bytes()
+	IsValidSubjectSlice(raw, 0, raw.Len(), allowWildcards)
+}
+
+@NoGC
+fun ParseStrictNonNegI64Slice(raw: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if end <= start {
+		return .None
+	}
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = raw[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun AppendI64Ascii(out: List[U8], v: I64) {
+	if v == 0 {
+		out.Push(b'0')
+		return
+	}
+	var tmp = Array[U8, 24].Zero()
+	var n: I64 = 0
+	var cur = v
+	for cur > 0 {
+		tmp[n] = (b'0' as I64 + cur % 10) as U8
+		n += 1
+		cur /= 10
+	}
+	var i = n - 1
+	for i >= 0 {
+		out.Push(tmp[i])
+		i -= 1
+	}
 }
 
 fun ValidateToken(name: String, value: String) -> Unit ! NatsError {
@@ -109,17 +164,8 @@ fun ValidateQueueGroup(value: String) -> Unit ! NatsError {
 }
 
 fun ParseStrictNonNegI64(s: String) -> ?I64 {
-	if s.Len() == 0 {
-		return .None
-	}
-	var i = 0
-	for i < s.Len() {
-		if !s.ByteAt(i).IsAsciiDigit() {
-			return .None
-		}
-		i += 1
-	}
-	I64.Parse(s)
+	let raw = s.Bytes()
+	ParseStrictNonNegI64Slice(raw, 0, raw.Len())
 }
 
 fun SplitFields(s: String) -> List[String] {
@@ -175,6 +221,171 @@ fun UnquoteErrMessage(raw: String) -> String {
 /// Encodes `CONNECT <json>\r\n`.
 pub fun EncodeConnect(opts: ConnectOptions) -> String {
 	"CONNECT " + opts.ToJson() + "\r\n"
+}
+
+/// Appends `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n` directly into reusable `out`.
+/// Performs zero heap allocations when `out` has sufficient capacity.
+pub fun EncodePubInto(subject: String, replyTo: String, payload: Slice[U8], out: List[U8]) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let plen = payload.Len()
+	if plen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
+	}
+	let est = 16 + subject.Len() + replyTo.Len() + plen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("PUB ".Bytes())
+	out.AppendSlice(subject.Bytes())
+	out.Push(b' ')
+	if replyTo.Len() > 0 {
+		out.AppendSlice(replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, plen)
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if plen > 0 {
+		out.AppendSlice(payload)
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Appends `HPUB <subject> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`
+/// directly into reusable `out` without allocating an intermediate header string.
+pub fun EncodeHPubInto(
+	subject: String,
+	replyTo: String,
+	headers: Headers,
+	payload: Slice[U8],
+	out: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	// Pre-compute exact formatted header byte length (with full smuggling/control-byte validation)
+	// so `HPUB` control line + headers + payload are written in one pass directly into `out`.
+	if HasControlByte(headers.status) || HasControlByte(headers.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR, LF, NUL, or control bytes"))
+	}
+	var hdrLen: I64 = HEADER_VERSION_PREFIX.Len() + 2
+	if headers.status.Len() > 0 {
+		hdrLen += 1 + headers.status.Len()
+		if headers.description.Len() > 0 {
+			hdrLen += 1 + headers.description.Len()
+		}
+	}
+	var i: I64 = 0
+	for i < headers.entries.Len() {
+		let entry = headers.entries[i]
+		if entry.key.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("header key must not be empty"))
+		}
+		let kraw = entry.key.Bytes()
+		var k: I64 = 0
+		for k < kraw.Len() {
+			let kb = kraw[k]
+			if kb < 0x20u8 || kb == 0x7Fu8 {
+				return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+			}
+			if kb == b':' || kb == b' ' || kb == b'\t' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':' or whitespace"))
+			}
+			k += 1
+		}
+		if HasControlByte(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+		}
+		hdrLen += entry.key.Len() + 2 + entry.value.Len() + 2
+		i += 1
+	}
+	hdrLen += 2 // trailing blank CRLF
+
+	if hdrLen > MAX_HEADER_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB header length exceeds maximum allowed size"))
+	}
+	let plen = payload.Len()
+	let totalLen = hdrLen + plen
+	if totalLen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB total length exceeds maximum allowed size"))
+	}
+	let est = 32 + subject.Len() + replyTo.Len() + totalLen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("HPUB ".Bytes())
+	out.AppendSlice(subject.Bytes())
+	out.Push(b' ')
+	if replyTo.Len() > 0 {
+		out.AppendSlice(replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, hdrLen)
+	out.Push(b' ')
+	AppendI64Ascii(out, totalLen)
+	out.Push(b'\r')
+	out.Push(b'\n')
+	out.AppendSlice(HEADER_VERSION_PREFIX.Bytes())
+	if headers.status.Len() > 0 {
+		out.Push(b' ')
+		out.AppendSlice(headers.status.Bytes())
+		if headers.description.Len() > 0 {
+			out.Push(b' ')
+			out.AppendSlice(headers.description.Bytes())
+		}
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	i = 0
+	for i < headers.entries.Len() {
+		let entry = headers.entries[i]
+		out.AppendSlice(entry.key.Bytes())
+		out.Push(b':')
+		out.Push(b' ')
+		out.AppendSlice(entry.value.Bytes())
+		out.Push(b'\r')
+		out.Push(b'\n')
+		i += 1
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if plen > 0 {
+		out.AppendSlice(payload)
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Appends `MSG <subject> <sid> [reply-to] <#bytes>\r\n<payload>\r\n` directly into reusable `out`.
+pub fun EncodeMsgInto(msg: Message, out: List[U8]) -> Unit ! NatsError {
+	try ValidateSubject("subject", msg.subject, false)
+	try ValidateToken("sid", msg.sid)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
+	let est = 24 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + msg.payload.Len()
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("MSG ".Bytes())
+	out.AppendSlice(msg.subject.Bytes())
+	out.Push(b' ')
+	out.AppendSlice(msg.sid.Bytes())
+	out.Push(b' ')
+	if msg.replyTo.Len() > 0 {
+		out.AppendSlice(msg.replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, msg.payload.Len())
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if msg.payload.Len() > 0 {
+		out.AppendSlice(msg.payload.Bytes())
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
 }
 
 /// Encodes `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n`.
@@ -371,6 +582,315 @@ pub fun EncodeServerOp(op: ServerOp) -> String ! NatsError {
 		.Ok => .Ok(EncodeOk())
 		.Err(msg) => .Ok(EncodeErr(msg))
 	}
+}
+
+/// Zero-allocation byte spans for a decoded NATS `MSG` or `HMSG` frame within a `Slice[U8]`.
+///
+/// For `MSG`, `isHMsg == false` and `headerLen == 0`. For `HMSG`, `data[headerStart..headerStart + headerLen]`
+/// is the validated `NATS/1.0...\r\n\r\n` header block and `data[payloadStart..payloadStart + payloadLen]`
+/// is the message body. `nextPos` is the byte offset immediately after the trailing `\r\n`.
+pub struct MsgSpan {
+	pub subjectStart: I64
+	pub subjectLen: I64
+	pub sidStart: I64
+	pub sidLen: I64
+	pub replyStart: I64
+	pub replyLen: I64
+	pub headerStart: I64
+	pub headerLen: I64
+	pub payloadStart: I64
+	pub payloadLen: I64
+	pub isHMsg: Bool
+	pub nextPos: I64
+}
+
+@NoGC
+fun FindControlLineCrlf(data: Slice[U8], start: I64, maxLine: I64) -> I64 {
+	let n = data.Len()
+	var i = start
+	for i < n {
+		let b = data[i]
+		if b == b'\r' {
+			if i - start > maxLine {
+				return -4 // exceeds maxLine
+			}
+			if i + 1 >= n {
+				return -2 // incomplete
+			}
+			if data[i + 1] != b'\n' {
+				return -3 // bare CR
+			}
+			return i
+		}
+		if b == b'\n' {
+			return -3 // bare LF
+		}
+		i += 1
+	}
+	if n - start > maxLine {
+		return -4
+	}
+	-2
+}
+
+/// Validates a NATS header block slice (`NATS/1.0...\r\n\r\n`) without allocating.
+@NoGC
+fun ValidateHeaderBlockSlice(data: Slice[U8], start: I64, len: I64) -> Bool {
+	if len > MAX_HEADER_BYTES || len < 12 {
+		return false
+	}
+	let end = start + len
+	// Must start with "NATS/1.0"
+	if data[start] != b'N' || data[start + 1] != b'A' || data[start + 2] != b'T' ||
+			data[start + 3] != b'S' || data[start + 4] != b'/' || data[start + 5] != b'1' ||
+			data[start + 6] != b'.' || data[start + 7] != b'0' {
+		return false
+	}
+	var pos = start
+	var firstLine = true
+	var foundEnd = false
+	for pos < end {
+		var lineEnd: I64 = -1
+		var j = pos
+		for j < end {
+			let b = data[j]
+			if b == 0u8 {
+				return false
+			}
+			if b == b'\r' {
+				if j + 1 >= end || data[j + 1] != b'\n' {
+					return false
+				}
+				lineEnd = j
+				break
+			}
+			if b == b'\n' {
+				return false
+			}
+			j += 1
+		}
+		if lineEnd < 0 {
+			return false
+		}
+		if firstLine {
+			firstLine = false
+			pos = lineEnd + 2
+			continue
+		}
+		if lineEnd == pos {
+			pos = lineEnd + 2
+			foundEnd = true
+			break
+		}
+		// Must have non-empty key before ':'.
+		var colon: I64 = -1
+		var c = pos
+		for c < lineEnd {
+			if data[c] == b':' {
+				colon = c
+				break
+			}
+			c += 1
+		}
+		if colon <= pos {
+			return false
+		}
+		pos = lineEnd + 2
+	}
+	foundEnd && pos == end
+}
+
+/// Decodes a NATS `MSG` or `HMSG` frame starting at `offset` in `data` with zero heap allocations,
+/// enforcing subject/sid/reply/length/CRLF/header-block validation and `maxPayloadBytes`.
+///
+/// Returns `.Ok(.None)` if more bytes are needed; `.Err` on protocol violation or non-`MSG`/`HMSG` line.
+pub fun DecodeMsgSpanWithLimit(data: Slice[U8], offset: I64, maxPayloadBytes: I64) -> ?MsgSpan ! NatsError {
+	let n = data.Len()
+	if offset < 0 || offset >= n {
+		return .Ok(.None)
+	}
+	let cr = FindControlLineCrlf(data, offset, MAX_CONTROL_LINE_BYTES)
+	if cr == -2 {
+		return .Ok(.None)
+	}
+	if cr == -4 {
+		return .Err(NatsError.Protocol("NATS control line exceeds maximum length"))
+	}
+	if cr == -3 {
+		return .Err(NatsError.Protocol("invalid CR/LF in NATS control line"))
+	}
+	let lineEnd = cr
+	let bodyOff = cr + 2
+	if lineEnd <= offset {
+		return .Err(NatsError.Protocol("empty NATS control line"))
+	}
+
+	// Match keyword "MSG" or "HMSG" case-insensitively without allocating.
+	var pos = offset
+	var isHMsg = false
+	let lineLen = lineEnd - offset
+	if lineLen >= 4 && (data[pos] == b'M' || data[pos] == b'm') &&
+			(data[pos + 1] == b'S' || data[pos + 1] == b's') &&
+			(data[pos + 2] == b'G' || data[pos + 2] == b'g') &&
+			(data[pos + 3] == b' ' || data[pos + 3] == b'\t') {
+		pos += 4
+	} else if lineLen >= 5 && (data[pos] == b'H' || data[pos] == b'h') &&
+			(data[pos + 1] == b'M' || data[pos + 1] == b'm') &&
+			(data[pos + 2] == b'S' || data[pos + 2] == b's') &&
+			(data[pos + 3] == b'G' || data[pos + 3] == b'g') &&
+			(data[pos + 4] == b' ' || data[pos + 4] == b'\t') {
+		isHMsg = true
+		pos += 5
+	} else {
+		return .Err(NatsError.Protocol("expected MSG or HMSG frame"))
+	}
+
+	// Parse up to 5 whitespace-delimited field spans on the stack (zero allocations).
+	var fStart = Array[I64, 6].Zero()
+	var fEnd = Array[I64, 6].Zero()
+	var fCount: I64 = 0
+	for pos < lineEnd {
+		for pos < lineEnd && (data[pos] == b' ' || data[pos] == b'\t') {
+			pos += 1
+		}
+		if pos >= lineEnd {
+			break
+		}
+		if fCount >= 6 {
+			return .Err(NatsError.Protocol("too many fields in NATS MSG/HMSG control line"))
+		}
+		fStart[fCount] = pos
+		for pos < lineEnd && data[pos] != b' ' && data[pos] != b'\t' {
+			pos += 1
+		}
+		fEnd[fCount] = pos
+		fCount += 1
+	}
+
+	let effMax = if maxPayloadBytes > 0 && maxPayloadBytes <= MAX_PAYLOAD_BYTES {
+		maxPayloadBytes
+	} else {
+		MAX_PAYLOAD_BYTES
+	}
+
+	if !isHMsg {
+		if fCount != 3 && fCount != 4 {
+			return .Err(NatsError.Protocol("MSG expects 3 or 4 arguments"))
+		}
+		let subjS = fStart[0]
+		let subjE = fEnd[0]
+		let sidS = fStart[1]
+		let sidE = fEnd[1]
+		let replyS = if fCount == 4 { fStart[2] } else { 0 }
+		let replyE = if fCount == 4 { fEnd[2] } else { 0 }
+		let lenIdx = if fCount == 4 { 3 } else { 2 }
+		if !IsValidSubjectSlice(data, subjS, subjE, false) {
+			return .Err(NatsError.Protocol("invalid MSG subject"))
+		}
+		if !IsValidTokenSlice(data, sidS, sidE) {
+			return .Err(NatsError.Protocol("invalid MSG sid"))
+		}
+		if replyE > replyS && !IsValidSubjectSlice(data, replyS, replyE, false) {
+			return .Err(NatsError.Protocol("invalid MSG reply-to subject"))
+		}
+		let payloadLen = match ParseStrictNonNegI64Slice(data, fStart[lenIdx], fEnd[lenIdx]) {
+			.Some(v) => v
+			.None => return .Err(NatsError.Protocol("invalid MSG payload length"))
+		}
+		if payloadLen > effMax {
+			return .Err(NatsError.Protocol("MSG payload length exceeds limit"))
+		}
+		let avail = n - bodyOff
+		if avail < 2 || avail - 2 < payloadLen {
+			return .Ok(.None)
+		}
+		let bodyEnd = bodyOff + payloadLen
+		if data[bodyEnd] != b'\r' || data[bodyEnd + 1] != b'\n' {
+			return .Err(NatsError.Protocol("missing CRLF terminator after NATS payload"))
+		}
+		return .Ok(.Some(MsgSpan{
+			subjectStart: subjS
+			subjectLen: subjE - subjS
+			sidStart: sidS
+			sidLen: sidE - sidS
+			replyStart: replyS
+			replyLen: replyE - replyS
+			headerStart: bodyOff
+			headerLen: 0
+			payloadStart: bodyOff
+			payloadLen: payloadLen
+			isHMsg: false
+			nextPos: bodyEnd + 2
+		}))
+	}
+
+	if fCount != 4 && fCount != 5 {
+		return .Err(NatsError.Protocol("HMSG expects 4 or 5 arguments"))
+	}
+	let subjS = fStart[0]
+	let subjE = fEnd[0]
+	let sidS = fStart[1]
+	let sidE = fEnd[1]
+	let replyS = if fCount == 5 { fStart[2] } else { 0 }
+	let replyE = if fCount == 5 { fEnd[2] } else { 0 }
+	let hdrIdx = if fCount == 5 { 3 } else { 2 }
+	let totIdx = if fCount == 5 { 4 } else { 3 }
+	if !IsValidSubjectSlice(data, subjS, subjE, false) {
+		return .Err(NatsError.Protocol("invalid HMSG subject"))
+	}
+	if !IsValidTokenSlice(data, sidS, sidE) {
+		return .Err(NatsError.Protocol("invalid HMSG sid"))
+	}
+	if replyE > replyS && !IsValidSubjectSlice(data, replyS, replyE, false) {
+		return .Err(NatsError.Protocol("invalid HMSG reply-to subject"))
+	}
+	let hdrLen = match ParseStrictNonNegI64Slice(data, fStart[hdrIdx], fEnd[hdrIdx]) {
+		.Some(v) => v
+		.None => return .Err(NatsError.Protocol("invalid HMSG header length"))
+	}
+	let totalLen = match ParseStrictNonNegI64Slice(data, fStart[totIdx], fEnd[totIdx]) {
+		.Some(v) => v
+		.None => return .Err(NatsError.Protocol("invalid HMSG total length"))
+	}
+	if totalLen > effMax {
+		return .Err(NatsError.Protocol("HMSG total length exceeds limit"))
+	}
+	if hdrLen > MAX_HEADER_BYTES {
+		return .Err(NatsError.Protocol("HMSG header length exceeds limit"))
+	}
+	if hdrLen > totalLen {
+		return .Err(NatsError.Protocol("HMSG header length exceeds total length"))
+	}
+	let avail = n - bodyOff
+	if avail < 2 || avail - 2 < totalLen {
+		return .Ok(.None)
+	}
+	let bodyEnd = bodyOff + totalLen
+	if data[bodyEnd] != b'\r' || data[bodyEnd + 1] != b'\n' {
+		return .Err(NatsError.Protocol("missing CRLF terminator after NATS payload"))
+	}
+	if !ValidateHeaderBlockSlice(data, bodyOff, hdrLen) {
+		return .Err(NatsError.Protocol("invalid NATS HMSG header block"))
+	}
+	.Ok(.Some(MsgSpan{
+		subjectStart: subjS
+		subjectLen: subjE - subjS
+		sidStart: sidS
+		sidLen: sidE - sidS
+		replyStart: replyS
+		replyLen: replyE - replyS
+		headerStart: bodyOff
+		headerLen: hdrLen
+		payloadStart: bodyOff + hdrLen
+		payloadLen: totalLen - hdrLen
+		isHMsg: true
+		nextPos: bodyEnd + 2
+	}))
+}
+
+/// Decodes a NATS `MSG` or `HMSG` frame starting at `offset` in `data` with zero heap allocations.
+pub fun DecodeMsgSpan(data: Slice[U8], offset: I64) -> ?MsgSpan ! NatsError {
+	DecodeMsgSpanWithLimit(data, offset, MAX_PAYLOAD_BYTES)
 }
 
 // --- Shared Buffered Byte Stream ---
@@ -604,6 +1124,61 @@ def Decoder {
 	}
 
 	fun ParseServerOp(var self) -> ?ServerOp ! NatsError {
+		let sl = self.fb.buf.AsSlice()
+		let pos = self.fb.pos
+		let avail = sl.Len() - pos
+		// Zero-intermediate-alloc fast path for MSG / HMSG frames.
+		if avail >= 4 {
+			let b0 = sl[pos]
+			let isMsg = (b0 == b'M' || b0 == b'm') && (sl[pos + 1] == b'S' || sl[pos + 1] == b's') &&
+				(sl[pos + 2] == b'G' || sl[pos + 2] == b'g') &&
+				(sl[pos + 3] == b' ' || sl[pos + 3] == b'\t')
+			let isHMsg = avail >= 5 && (b0 == b'H' || b0 == b'h') &&
+				(sl[pos + 1] == b'M' || sl[pos + 1] == b'm') &&
+				(sl[pos + 2] == b'S' || sl[pos + 2] == b's') &&
+				(sl[pos + 3] == b'G' || sl[pos + 3] == b'g') &&
+				(sl[pos + 4] == b' ' || sl[pos + 4] == b'\t')
+			if isMsg || isHMsg {
+				let spOpt = try DecodeMsgSpanWithLimit(sl, pos, MAX_PAYLOAD_BYTES)
+				let sp = match spOpt {
+					.Some(s) => s
+					.None => return .Ok(.None)
+				}
+				let subject = String.FromBytes(sl[sp.subjectStart..sp.subjectStart + sp.subjectLen])
+				let sid = String.FromBytes(sl[sp.sidStart..sp.sidStart + sp.sidLen])
+				let replyTo = if sp.replyLen > 0 {
+					String.FromBytes(sl[sp.replyStart..sp.replyStart + sp.replyLen])
+				} else {
+					""
+				}
+				let payload = if sp.payloadLen > 0 {
+					String.FromBytes(sl[sp.payloadStart..sp.payloadStart + sp.payloadLen])
+				} else {
+					""
+				}
+				if !sp.isHMsg {
+					self.fb.pos = sp.nextPos
+					return .Ok(.Some(ServerOp.Msg(Message{
+						subject: subject
+						sid: sid
+						replyTo: replyTo
+						headers: .None
+						payload: payload
+					})))
+				}
+				let hdrRaw = String.FromBytes(sl[sp.headerStart..sp.headerStart + sp.headerLen])
+				let headers = try ParseHeaders(hdrRaw)
+				self.fb.pos = sp.nextPos
+				return .Ok(.Some(ServerOp.HMsg(Message{
+					subject: subject
+					sid: sid
+					replyTo: replyTo
+					headers: .Some(headers)
+					payload: payload
+				})))
+			}
+		}
+
 		let line = match try self.fb.ReadLine() {
 			.Some(l) => l
 			.None => return .Ok(.None)

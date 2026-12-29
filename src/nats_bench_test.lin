@@ -148,6 +148,71 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		b.Keep(got)
 	}
 	tr.Close()
-	listener.Close()
 	_ = serverTask.Join()
+	listener.Close()
+}
+
+@Bench
+fun BenchEncodePubInto1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let ps = payload.Bytes()
+	let out = List[U8].WithCapacity(1088)
+	b.SetBytes(1024)
+	b.Iter { =>
+		out.Clear()
+		match EncodePubInto("bench.subject", "", ps, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchEncodeHPubInto1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let ps = payload.Bytes()
+	var hdrs = Headers.New()
+	hdrs.Add("X-Trace-Id", "trace-1234567890abcdef")
+	hdrs.Add("X-Source", "nats-bench")
+	hdrs.Add("X-Priority", "high")
+	let out = List[U8].WithCapacity(1280)
+	b.SetBytes(1024)
+	b.Iter { =>
+		out.Clear()
+		match EncodeHPubInto("bench.subject", "bench.reply", hdrs, ps, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchDecodeMsgSpan1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let frame = "MSG bench.subject 1 1024\r\n" + payload + "\r\n"
+	let sl = frame.Bytes()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodeMsgSpan(sl, 0) {
+			.Ok(.Some(sp)) => b.Keep(sp.payloadLen)
+			_ => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchDecodeHMsgSpan1KB(b: ^testing.Bench) {
+	let payload = BenchPayloadString(1024)
+	let hdrText = "NATS/1.0\r\nX-Trace-Id: trace-1234567890abcdef\r\nX-Source: nats-bench\r\nX-Priority: high\r\n\r\n"
+	let total = hdrText.Len() + payload.Len()
+	let frame = "HMSG bench.subject 1 " + hdrText.Len().ToString() + " " + total.ToString() + "\r\n" +
+		hdrText + payload + "\r\n"
+	let sl = frame.Bytes()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodeMsgSpan(sl, 0) {
+			.Ok(.Some(sp)) => b.Keep(sp.payloadLen)
+			_ => b.Keep(0)
+		}
+	}
 }

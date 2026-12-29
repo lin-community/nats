@@ -190,6 +190,70 @@ pub fun NatsServerProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Server
 	let lineLimit = EffectiveNatsLineLimit(MAX_CONTROL_LINE_BYTES)
 	smart_socket.Protocol[ServerOp]{
 		decode: (var buf) => {
+			let rem = buf.ReadableLen()
+			if rem == 0 {
+				return .Ok(.None)
+			}
+			let sl = buf.ReadableSlice()
+			// Zero-intermediate-alloc fast path for MSG / HMSG frames directly on ReadBuffer slice.
+			if rem >= 4 {
+				let b0 = sl[0]
+				let isMsg = (b0 == b'M' || b0 == b'm') && (sl[1] == b'S' || sl[1] == b's') &&
+					(sl[2] == b'G' || sl[2] == b'g') && (sl[3] == b' ' || sl[3] == b'\t')
+				let isHMsg = rem >= 5 && (b0 == b'H' || b0 == b'h') && (sl[1] == b'M' || sl[1] == b'm') &&
+					(sl[2] == b'S' || sl[2] == b's') && (sl[3] == b'G' || sl[3] == b'g') &&
+					(sl[4] == b' ' || sl[4] == b'\t')
+				if isMsg || isHMsg {
+					let spOpt = match DecodeMsgSpanWithLimit(sl, 0, payloadLimit) {
+						.Ok(o) => o
+						.Err(e) => {
+							if e.message.Contains("exceeds limit") || e.message.Contains("maximum length") {
+								return .Err(smart_socket.SocketError.New(.LimitExceeded, e.ToString()))
+							}
+							return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+						}
+					}
+					let sp = match spOpt {
+						.Some(s) => s
+						.None => return .Ok(.None)
+					}
+					let subject = String.FromBytes(sl[sp.subjectStart..sp.subjectStart + sp.subjectLen])
+					let sid = String.FromBytes(sl[sp.sidStart..sp.sidStart + sp.sidLen])
+					let replyTo = if sp.replyLen > 0 {
+						String.FromBytes(sl[sp.replyStart..sp.replyStart + sp.replyLen])
+					} else {
+						""
+					}
+					let payload = if sp.payloadLen > 0 {
+						String.FromBytes(sl[sp.payloadStart..sp.payloadStart + sp.payloadLen])
+					} else {
+						""
+					}
+					if !sp.isHMsg {
+						buf.Consume(sp.nextPos)
+						return .Ok(.Some(.Msg(Message{
+							subject: subject
+							sid: sid
+							replyTo: replyTo
+							headers: .None
+							payload: payload
+						})))
+					}
+					let hdrRaw = String.FromBytes(sl[sp.headerStart..sp.headerStart + sp.headerLen])
+					let headers = match ParseHeaders(hdrRaw) {
+						.Ok(h) => h
+						.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+					}
+					buf.Consume(sp.nextPos)
+					return .Ok(.Some(.HMsg(Message{
+						subject: subject
+						sid: sid
+						replyTo: replyTo
+						headers: .Some(headers)
+						payload: payload
+					})))
+				}
+			}
 			let probed = try ProbeControlLine(buf, lineLimit)
 			let .(line, bodyOff) = match probed {
 				.Some(pair) => pair
@@ -543,8 +607,10 @@ pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Client
 
 /// Encodes a `PUB` command once into an immutable `smart_socket.SharedBytes` for zero-copy writes.
 pub fun EncodeNatsPubShared(subject: String, replyTo: String, payload: String) -> smart_socket.SharedBytes ! NatsError {
-	let wire = try EncodePub(subject, replyTo, payload)
-	.Ok(smart_socket.SharedBytes.FromString(wire))
+	let est = 16 + subject.Len() + replyTo.Len() + payload.Len() + (if replyTo.Len() > 0 { 1 } else { 0 })
+	var buf = List[U8].WithCapacity(est)
+	try EncodePubInto(subject, replyTo, payload.Bytes(), buf)
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
 }
 
 /// Encodes an `HPUB` command once into an immutable `smart_socket.SharedBytes`.
@@ -554,8 +620,9 @@ pub fun EncodeNatsHPubShared(
 	headers: Headers,
 	payload: String,
 ) -> smart_socket.SharedBytes ! NatsError {
-	let wire = try EncodeHPub(subject, replyTo, headers, payload)
-	.Ok(smart_socket.SharedBytes.FromString(wire))
+	var buf = List[U8].WithCapacity(64 + subject.Len() + replyTo.Len() + payload.Len())
+	try EncodeHPubInto(subject, replyTo, headers, payload.Bytes(), buf)
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
 }
 
 /// Encodes a `MSG` (or `HMSG` when headers are present) once into `smart_socket.SharedBytes`

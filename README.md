@@ -25,10 +25,27 @@ Pure-Lin NATS text protocol client library built on `std.net` and `lin-community
   - Immutable `SharedBytes` zero-copy `PUB`/`HPUB`/`MSG` encoding, batching, and multi-session fan-out (`EncodeNatsPubShared`, `EncodeNatsHPubShared`, `EncodeNatsMsgShared`, `EncodeNatsBatchShared`, `BroadcastNatsShared`).
   - Idle `PING\r\n` heartbeat plugins (`NatsHeartbeatPlugin` / `NatsServerHeartbeatPlugin`), bounded backpressure (`SmartTransportOptions`), TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithNatsTlsServer`), and `SmartNatsServer` / `SmartNatsClient`.
 
-## Recent Changes (`0.1.3`)
+## Recent Changes (`0.1.6`)
 
-- Aligned compatibility with Lin `>=0.22.0`, bumped `lin-community/tls` to `>=0.5.0`, and cleared compiler warnings.
-- Pre-sized encode `StringBuilder`s, switched decoder buffer compaction to in-place `mem.Move`, and hardened subtraction-based bounds checks in `src/codec.lin`.
+- Added zero-allocation wire APIs (`0 breaking`): `MsgSpan`, `DecodeMsgSpan`, `DecodeMsgSpanWithLimit`, `EncodePubInto`, `EncodeHPubInto`, `EncodeMsgInto`, and `FormatHeadersInto`.
+- Switched `Decoder.ParseServerOp` and `NatsServerProtocol.decode` to a zero-intermediate-alloc `MSG`/`HMSG` slice fast path (eliminating per-frame control-line `String`/`SplitFields` allocations), switched `EncodeNatsPubShared`/`EncodeNatsHPubShared` to single-buffer `SharedBytes.FromOwned`, added zero-alloc case-insensitive `Headers.Get`/`GetAll`/`Del`, and added reusable `Client.writeBuf`.
+
+## Benchmarks (`0.1.5` → `0.1.6`, Apple M6 `aarch64-macos`, `Lin 0.22.0-rc.1`)
+
+Measured with `lin bench . --samples 5 --time 200ms`:
+
+| Benchmark | `0.1.5` Baseline | `0.1.6` | Throughput (`0.1.6`) | Allocs (`0.1.6`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchDecodeMsgSpan1KB` vs `BenchDecodeMsg1KB` | 1.1 us (4 allocs) | **135.0 ns** | **7.26 GB/s** | **0 B / 0** | **8.15×** |
+| `BenchDecodeHMsgSpan1KB` vs `BenchDecodeHMsgHeaders1KB` | 2.0 us (6 allocs) | **266.8 ns** | **3.99 GB/s** | **0 B / 0** | **7.50×** |
+| `BenchEncodePubInto1KB` vs `BenchEncodePub1KB` | 351.2 ns (1 alloc) | **208.9 ns** | **4.57 GB/s** | **0 B / 0** | **1.68×** |
+| `readbuffer_decode` (`NatsServerProtocol`) | 1.0 us (4 allocs) | **603.9 ns** | **90.0 MB/s** | 63 B / 3 | **1.66×** |
+| `BenchDecodeMsg1KB` (`Decoder`) | 1.1 us (4 allocs) | **757.2 ns** | **1.29 GB/s** | 1.0 KB / 3 | **1.45×** |
+| `BenchEncodeHPubInto1KB` vs `BenchEncodeHPubHeaders1KB` | 1.0 us (4 allocs) | **718.7 ns** | **1.33 GB/s** | **0 B / 0** | **1.39×** |
+| `BenchEncodeHPubHeaders1KB` | 1.0 us (4 allocs) | **788.5 ns** | **1.21 GB/s** | 2.1 KB / 2 | **1.27×** |
+| `shared_bytes_pub` (`EncodeNatsPubShared`) | 537.6 ns (4 allocs) | **457.7 ns** | **66.7 MB/s** | 128 B / 3 | **1.17×** |
+| `BenchDecodeHMsgHeaders1KB` (`Decoder`) | 2.0 us | **1.8 us** | **603.6 MB/s** | 1.3 KB / 6 | **1.11×** |
+| `BenchEncodePub1KB` | 351.2 ns | **321.5 ns** | **2.97 GB/s** | 2.0 KB / 1 | **1.09×** |
 
 ## Installation
 
@@ -36,7 +53,7 @@ Add `lin-community/nats` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/nats" = "0.1.3"
+"lin-community/nats" = "0.1.6"
 ```
 
 Requires Lin `>=0.22.0`. Dependency: `lin-community/tls >=0.5.0`.

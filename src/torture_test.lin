@@ -188,3 +188,84 @@ fun TestNatsConcurrentTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 200 * 4)
 }
+
+@Test
+fun TestNatsZeroAllocEncodeIntoAndMsgSpan(t: ^testing.Test) {
+	// 1. EncodePubInto & EncodeHPubInto & FormatHeadersInto & EncodeMsgInto byte-for-byte parity.
+	let buf = List[U8].WithCapacity(256)
+	t.AssertOk(EncodePubInto("orders.created", "reply.1", "payload-123".Bytes(), buf))
+	let refPub = t.AssertOk(EncodePub("orders.created", "reply.1", "payload-123"))
+	t.Equal(String.FromBytes(buf.AsSlice()), refPub, "EncodePubInto parity")
+
+	var hdrs = Headers.WithStatus("200", "OK")
+	hdrs.Add("X-Trace", "abc")
+	hdrs.Add("X-Node", "n1")
+	t.Equal(hdrs.Get("x-trace") ?? "", "abc", "case-insensitive Headers.Get")
+	buf.Clear()
+	t.AssertOk(FormatHeadersInto(hdrs, buf))
+	t.Equal(String.FromBytes(buf.AsSlice()), t.AssertOk(FormatHeaders(hdrs)), "FormatHeadersInto parity")
+
+	buf.Clear()
+	t.AssertOk(EncodeHPubInto("orders.created", "reply.2", hdrs, "body-hpub".Bytes(), buf))
+	t.Equal(
+		String.FromBytes(buf.AsSlice()),
+		t.AssertOk(EncodeHPub("orders.created", "reply.2", hdrs, "body-hpub")),
+		"EncodeHPubInto parity",
+	)
+
+	let msg = Message{
+		subject: "orders.ack"
+		sid: "7"
+		replyTo: "inbox.9"
+		headers: .None
+		payload: "ok!"
+	}
+	buf.Clear()
+	t.AssertOk(EncodeMsgInto(msg, buf))
+	t.Equal(String.FromBytes(buf.AsSlice()), t.AssertOk(EncodeMsg(msg)), "EncodeMsgInto parity")
+
+	// 2. DecodeMsgSpan for MSG and HMSG (complete, partial, and fail-closed attacks).
+	let spOpt = t.AssertOk(DecodeMsgSpan(buf.AsSlice(), 0))
+	match spOpt {
+		.Some(sp) => {
+			t.Assert(!sp.isHMsg)
+			t.Equal(String.FromBytes(buf[sp.subjectStart..sp.subjectStart + sp.subjectLen]), "orders.ack")
+			t.Equal(String.FromBytes(buf[sp.sidStart..sp.sidStart + sp.sidLen]), "7")
+			t.Equal(String.FromBytes(buf[sp.replyStart..sp.replyStart + sp.replyLen]), "inbox.9")
+			t.Equal(String.FromBytes(buf[sp.payloadStart..sp.payloadStart + sp.payloadLen]), "ok!")
+			t.Equal(sp.nextPos, buf.Len())
+		}
+		.None => t.Fail("expected complete MsgSpan")
+	}
+
+	let hmsgWire = t.AssertOk(EncodeHMsg(Message{
+		subject: "orders.h"
+		sid: "4"
+		replyTo: ""
+		headers: .Some(hdrs)
+		payload: "hello-hdr"
+	}))
+	let hspOpt = t.AssertOk(DecodeMsgSpan(hmsgWire.Bytes(), 0))
+	match hspOpt {
+		.Some(sp) => {
+			t.Assert(sp.isHMsg)
+			t.Equal(String.FromBytes(hmsgWire.Bytes()[sp.subjectStart..sp.subjectStart + sp.subjectLen]), "orders.h")
+			t.Equal(String.FromBytes(hmsgWire.Bytes()[sp.payloadStart..sp.payloadStart + sp.payloadLen]), "hello-hdr")
+			t.Equal(sp.nextPos, hmsgWire.Len())
+		}
+		.None => t.Fail("expected complete HMSG MsgSpan")
+	}
+
+	// Partial frame -> Ok(None).
+	match t.AssertOk(DecodeMsgSpan(hmsgWire.Bytes()[0..hmsgWire.Len() - 1], 0)) {
+		.None => {}
+		.Some(_) => t.Fail("truncated HMSG must return None")
+	}
+
+	// Fail-closed smuggling & malformed rejections in DecodeMsgSpan.
+	t.Assert(DecodeMsgSpan("MSG bad.*.subj 1 2\r\nok\r\n".Bytes(), 0).IsErr(), "wildcard MSG subject")
+	t.Assert(DecodeMsgSpan("MSG ok 1 2\r\nokXX".Bytes(), 0).IsErr(), "missing payload CRLF")
+	t.Assert(DecodeMsgSpan("MSG ok 1 2\nok\r\n".Bytes(), 0).IsErr(), "bare LF control line")
+	t.Assert(DecodeMsgSpan("HMSG ok 1 12 12\r\nBADX/1.0\r\n\r\n\r\n".Bytes(), 0).IsErr(), "bad header version")
+	t.Assert(DecodeMsgSpan("HMSG ok 1 99 10\r\nNATS/1.0\r\n\r\n".Bytes(), 0).IsErr(), "hdrLen > totalLen")
+}

@@ -114,6 +114,7 @@ pub struct Client {
 	inboxPrefix: String
 	pendingMsgs: List[Message]
 	activeSubs: Map[String, Subscription]
+	writeBuf: List[U8] = []
 }
 
 def Client {
@@ -338,27 +339,40 @@ def Client {
 			if payload.Len() > MAX_PAYLOAD_BYTES {
 				return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
 			}
-			let sb = StringBuilder.WithCapacity(24 + subject.Len() + replyTo.Len())
-			sb.Append("PUB ")
-			sb.Append(subject)
-			sb.AppendByte(b' ')
-			if replyTo.Len() > 0 {
-				sb.Append(replyTo)
-				sb.AppendByte(b' ')
+			self.writeBuf.Clear()
+			let hdrEst = 24 + subject.Len() + replyTo.Len()
+			if self.writeBuf.Cap() < hdrEst {
+				self.writeBuf.Reserve(hdrEst)
 			}
-			sb.AppendI64(payload.Len())
-			sb.Append("\r\n")
-			let hdr = sb.Build()
+			self.writeBuf.AppendSlice("PUB ".Bytes())
+			self.writeBuf.AppendSlice(subject.Bytes())
+			self.writeBuf.Push(b' ')
+			if replyTo.Len() > 0 {
+				self.writeBuf.AppendSlice(replyTo.Bytes())
+				self.writeBuf.Push(b' ')
+			}
+			AppendI64Ascii(self.writeBuf, payload.Len())
+			self.writeBuf.Push(b'\r')
+			self.writeBuf.Push(b'\n')
 			let crlf: Array[U8, 2] = [b'\r', b'\n']
-			let bufs: Array[Slice[U8], 3] = [hdr.Bytes(), payload.Bytes(), crlf.AsSlice()]
+			let bufs: Array[Slice[U8], 3] = [
+				self.writeBuf.AsSlice(), payload.Bytes(), crlf.AsSlice(),
+			]
 			try self.SendVectored(bufs[0..3])
 			if self.verbose {
 				try self.WaitForOk()
 			}
 			return .Ok(.())
 		}
-		let wire = try EncodePub(subject, replyTo, payload)
-		try self.SendAll(wire)
+		if self.closed {
+			return .Err(NatsError.Closed("connection is closed"))
+		}
+		self.writeBuf.Clear()
+		try EncodePubInto(subject, replyTo, payload.Bytes(), self.writeBuf)
+		match self.transport.WriteAll(self.writeBuf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(NatsError.Io(e.ToString()))
+		}
 		if self.verbose {
 			try self.WaitForOk()
 		}

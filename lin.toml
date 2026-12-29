@@ -1,6 +1,6 @@
 [package]
 name = "nats"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin NATS text protocol client library built on std.net with decoupled streaming codec and header support."
