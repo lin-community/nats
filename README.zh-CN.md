@@ -1,0 +1,143 @@
+# nats
+
+[English](README.md) | 简体中文
+
+基于 `std.net` 与 `lin-community/tls` 的纯 [Lin](https://github.com/linlang-dev/lin) NATS 文本协议客户端库，提供解耦的流式协议编解码器、`NATS/1.0` 消息头（`HPUB`/`HMSG`）、发布/订阅、请求-响应（Request/Reply）、`Flush` 支持，以及统一的明文 / TLS 1.3 传输层。
+
+## 特性
+
+- **解耦的纯内存协议编解码器**
+  - 支持全部 12 种 NATS 文本协议指令：`INFO`、`CONNECT`、`PUB`、`HPUB`、`SUB`、`UNSUB`、`MSG`、`HMSG`、`PING`、`PONG`、`+OK`、`-ERR`。
+  - 完整的 `NATS/1.0` 消息头解析与格式化（`Headers`、多值键、大小写不敏感查找、状态与描述行如 `NATS/1.0 503 No Responders`）。
+  - 流式缓冲 `Decoder`（服务端到客户端 `ServerOp`）与 `ClientDecoder`（客户端到服务端 `ClientOp`），支持任意分片/粘包帧，并使用原地 `mem.Move` 压缩读缓冲。
+- **基于 `std.net` 的 TCP / TLS 1.3 客户端**
+  - 统一 `Transport { Plain(TcpStream); Tls(TlsStream) }` 传输层，明文零拷贝读写并支持纯 Lin TLS 1.3 加密。
+  - 通过 `Options.tlsEnabled` 在初始 `INFO` 帧后升级为 NATS `tls://` / STARTTLS；服务端声明 `tls_required: true` 时拒绝明文连接，TLS 失败绝不降级回明文。
+  - 默认开启 TLS 证书链与主机名校验；可通过 `Options.tlsRootCaPem` 传入自定义 CA 证书包，通过 `Options.tlsServerName` 覆盖 SNI/主机名校验。
+  - 完整 `INFO` / `CONNECT` / `PING` / `PONG` 握手，支持可选 token/用户名密码认证与 `verbose`（`+OK`）模式。
+  - 高层 API：`Connect`、`ConnectWithOptions`、`Publish`、`PublishRequest`、`PublishWithHeaders`、`PublishRequestWithHeaders`、`PublishMsg`、`Subscribe`、`QueueSubscribe`、`Unsubscribe`、`UnsubscribeAfter`、`NextMsg`、`NextMsgFor`、`Request`、`RequestWithHeaders`、`Flush`、`Ping`、`Close`。
+  - 对服务端 `PING` 自动回复 `PONG`，并在 `Flush` / `NextMsgFor` 期间以 FIFO 方式缓冲交错到达的消息。
+  - 通过 `net.Resolve` + `TcpStream.ConnectWith` 支持 IPv4 与 IPv6 连接。
+- **纯 Lin 边界**
+  - 仅依赖标准库与纯 Lin 包 `lin-community/tls`；提供完整的离线测试套件，含进程内回环 TCP 与 TLS 1.3 Mock NATS 服务端测试。
+
+## 近期变更（`0.1.3`）
+
+- 适配 Lin `>=0.22.0`，将 `lin-community/tls` 升级为 `>=0.5.0`，清零编译告警。
+- 编码阶段预分配 `StringBuilder`，解码缓冲压缩切换为原地 `mem.Move`，并强化 `src/codec.lin` 中基于减法的边界检查。
+
+## 安装
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/nats" = "0.1.3"
+```
+
+要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`。
+
+然后拉取并构建：
+
+```bash
+lin fetch
+lin build
+```
+
+## 快速开始
+
+### 发布、订阅与请求-响应
+
+```lin
+import nats
+
+pub fun Main() -> I64 {
+	var client = match nats.Client.Connect("127.0.0.1", 4222) {
+		.Ok(c) => c
+		.Err(e) => {
+			Println("Connect failed: ${e}")
+			return 1
+		}
+	}
+	defer { client.Close() }
+
+	let sub = match client.Subscribe("events.*") {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("Subscribe failed: ${e}")
+			return 1
+		}
+	}
+
+	_ = client.Publish("events.hello", "hello from lin")
+	if let .Ok(msg) = client.NextMsgFor(sub.sid) {
+		Println("${msg.subject}: ${msg.payload}")
+	}
+
+	var hdrs = nats.Headers.New()
+	hdrs.Add("X-Trace-Id", "abc-123")
+	if let .Ok(reply) = client.RequestWithHeaders("svc.echo", hdrs, "ping") {
+		Println("Reply: ${reply.payload}")
+	}
+
+	_ = client.Unsubscribe(sub.sid)
+	_ = client.Flush()
+	0
+}
+```
+
+### TLS 1.3（STARTTLS / `tls://`）
+
+```lin
+import nats
+
+pub fun ConnectTls(pemPath: String) -> Unit ! String {
+	var opts = nats.Options.Default()
+	opts.host = "broker.internal"
+	opts.port = 4222
+	opts.tlsEnabled = true
+	opts.tlsServerName = "broker.internal" // 可选 SNI/主机名覆盖
+	opts.tlsRootCaPem = readRootCa(pemPath) // 可选自定义 CA 证书包
+	let client = try nats.Client.ConnectWithOptions(opts)
+	// ... 通过加密连接发布/订阅
+}
+```
+
+全部 TLS 选项（`tlsEnabled`、`tlsServerName`、`tlsRootCaPem`）均提供向后兼容默认值，既有 `Options{ ... }` 结构体字面量仍可默认以明文编译运行。
+
+### 流式协议编解码
+
+```lin
+import nats
+
+pub fun ParseChunks() {
+	var dec = nats.Decoder.New()
+	dec.FeedString("MSG demo 1 5\r\nhe")
+	// 帧未完整 -> 返回 .Ok(.None) 且保留缓冲数据
+	dec.FeedString("llo\r\n")
+	if let .Ok(.Some(.Msg(msg))) = dec.DecodeNext() {
+		Println("${msg.subject}: ${msg.payload}")
+	}
+}
+```
+
+## 限制
+
+- **TLS 客户端双向认证**：`lin-community/tls` 当前仅支持服务端认证的 TLS 1.3，暂不支持客户端证书（mTLS）。
+- **接收安全上限**：控制行上限 4096 字节，消息头块上限 65536 字节，载荷上限 64 MiB；超限帧返回 `NatsError.kind == .Protocol`。
+- **严格 subject 校验**：编码阶段拒绝空段、控制/空白字符以及发布/回复 subject 中的通配符（`SUB` 仅允许整段 `*` 与末尾 `>`）。
+
+## 开发与测试
+
+```bash
+lin fetch .
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache -v .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
+```
+
+## 许可证
+
+[Apache-2.0](LICENSE)
