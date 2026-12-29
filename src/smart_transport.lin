@@ -242,6 +242,15 @@ pub fun NatsServerProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Server
 				let subject = fields[0]
 				let sid = fields[1]
 				let replyTo = if fields.Len() == 4 { fields[2] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG subject"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG sid"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG reply-to subject"))
+				}
 				let lenStr = if fields.Len() == 4 {
 					fields[3]
 				} else {
@@ -276,6 +285,15 @@ pub fun NatsServerProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Server
 				let subject = fields[0]
 				let sid = fields[1]
 				let replyTo = if fields.Len() == 5 { fields[2] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG subject"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG sid"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG reply-to subject"))
+				}
 				let hdrLenStr = if fields.Len() == 5 {
 					fields[3]
 				} else {
@@ -387,6 +405,15 @@ pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Client
 				} else {
 					fields[1]
 				}
+				if !IsValidSubject(subject, true) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB subject"))
+				}
+				if queueGroup.Len() > 0 && !IsValidToken(queueGroup) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB queue group"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB sid"))
+				}
 				buf.Consume(bodyOff)
 				return .Ok(.Some(.Sub{ subject: subject; queueGroup: queueGroup; sid: sid }))
 			}
@@ -396,6 +423,9 @@ pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Client
 					return .Err(smart_socket.SocketError.New(.Protocol, "UNSUB expects 1 or 2 arguments"))
 				}
 				let sid = fields[0]
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid UNSUB sid"))
+				}
 				let maxMsgs: ?I64 = if fields.Len() == 2 {
 					match ParseStrictNonNegI64(fields[1]) {
 						.Some(n) => .Some(n)
@@ -414,6 +444,12 @@ pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Client
 				}
 				let subject = fields[0]
 				let replyTo = if fields.Len() == 3 { fields[1] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid PUB subject"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid PUB reply-to subject"))
+				}
 				let lenStr = if fields.Len() == 3 {
 					fields[2]
 				} else {
@@ -441,6 +477,12 @@ pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[Client
 				}
 				let subject = fields[0]
 				let replyTo = if fields.Len() == 4 { fields[1] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB subject"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB reply-to subject"))
+				}
 				let hdrLenStr = if fields.Len() == 4 {
 					fields[2]
 				} else {

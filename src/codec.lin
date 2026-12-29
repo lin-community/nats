@@ -181,6 +181,9 @@ pub fun EncodeConnect(opts: ConnectOptions) -> String {
 pub fun EncodePub(subject: String, replyTo: String, payload: String) -> String ! NatsError {
 	try ValidateSubject("subject", subject, false)
 	try ValidateOptionalSubject("replyTo", replyTo)
+	if payload.Len() > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
+	}
 	let est = 16 + subject.Len() + replyTo.Len() + payload.Len() + (if replyTo.Len() > 0 { 1 } else { 0 })
 	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("PUB ")
@@ -202,7 +205,13 @@ pub fun EncodeHPub(subject: String, replyTo: String, headers: Headers, payload: 
 	try ValidateSubject("subject", subject, false)
 	try ValidateOptionalSubject("replyTo", replyTo)
 	let hdrWire = try FormatHeaders(headers)
+	if hdrWire.Len() > MAX_HEADER_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB header length exceeds maximum allowed size"))
+	}
 	let totalLen = hdrWire.Len() + payload.Len()
+	if totalLen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB total length exceeds maximum allowed size"))
+	}
 	let est = 32 + subject.Len() + replyTo.Len() + totalLen + (if replyTo.Len() > 0 { 1 } else { 0 })
 	let sb = StringBuilder.WithCapacity(est)
 	sb.Append("HPUB ")
@@ -649,6 +658,15 @@ def Decoder {
 		let subject = fields[0]
 		let sid = fields[1]
 		let replyTo = if fields.Len() == 4 { fields[2] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid MSG subject: " + subject))
+		}
+		if !IsValidToken(sid) {
+			return .Err(NatsError.Protocol("invalid MSG sid: " + sid))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid MSG reply-to subject: " + replyTo))
+		}
 		let lenStr = if fields.Len() == 4 {
 			fields[3]
 		} else {
@@ -682,6 +700,15 @@ def Decoder {
 		let subject = fields[0]
 		let sid = fields[1]
 		let replyTo = if fields.Len() == 5 { fields[2] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid HMSG subject: " + subject))
+		}
+		if !IsValidToken(sid) {
+			return .Err(NatsError.Protocol("invalid HMSG sid: " + sid))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid HMSG reply-to subject: " + replyTo))
+		}
 		let hdrLenStr = if fields.Len() == 5 {
 			fields[3]
 		} else {
@@ -836,6 +863,15 @@ def ClientDecoder {
 			} else {
 				fields[1]
 			}
+			if !IsValidSubject(subject, true) {
+				return .Err(NatsError.Protocol("invalid SUB subject: " + subject))
+			}
+			if queueGroup.Len() > 0 && !IsValidToken(queueGroup) {
+				return .Err(NatsError.Protocol("invalid SUB queue group: " + queueGroup))
+			}
+			if !IsValidToken(sid) {
+				return .Err(NatsError.Protocol("invalid SUB sid: " + sid))
+			}
 			return .Ok(.Some(ClientOp.Sub{ subject: subject; queueGroup: queueGroup; sid: sid }))
 		}
 		if kw == "UNSUB" {
@@ -844,6 +880,9 @@ def ClientDecoder {
 				return .Err(NatsError.Protocol("UNSUB expects 1 or 2 arguments, got " + fields.Len().ToString()))
 			}
 			let sid = fields[0]
+			if !IsValidToken(sid) {
+				return .Err(NatsError.Protocol("invalid UNSUB sid: " + sid))
+			}
 			let maxMsgs: ?I64 = if fields.Len() == 2 {
 				match ParseStrictNonNegI64(fields[1]) {
 					.Some(n) => .Some(n)
@@ -871,6 +910,12 @@ def ClientDecoder {
 		}
 		let subject = fields[0]
 		let replyTo = if fields.Len() == 3 { fields[1] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid PUB subject: " + subject))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid PUB reply-to subject: " + replyTo))
+		}
 		let lenStr = if fields.Len() == 3 {
 			fields[2]
 		} else {
@@ -897,6 +942,12 @@ def ClientDecoder {
 		}
 		let subject = fields[0]
 		let replyTo = if fields.Len() == 4 { fields[1] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid HPUB subject: " + subject))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid HPUB reply-to subject: " + replyTo))
+		}
 		let hdrLenStr = if fields.Len() == 4 {
 			fields[2]
 		} else {

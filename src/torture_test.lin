@@ -1,0 +1,190 @@
+//! Adversarial wire-protocol torture suite for `nats`:
+//! - Strict subject & wildcard validation matrix (encode & decode)
+//! - CRLF / NUL command-smuggling injection guards on subjects, reply-to, headers, queue groups, sids
+//! - Oversized payload & control-line DoS caps failing closed BEFORE allocating
+//! - Concurrent `--race` stress across Decoder, ClientDecoder, and header codecs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestNatsSubjectAndWildcardTortureMatrix(t: ^testing.Test) {
+	// Invalid subjects for BOTH PUB and SUB: spaces, tabs, CR, LF, NUL, control bytes, empty tokens, misplaced '>'.
+	let alwaysBad: List[String] = [
+		"", " ", "foo bar", "foo\tbar", "foo\rbar", "foo\nbar", "foo\r\nPUB evil 0\r\n\r\n",
+		"foo\0bar", "foo\x01bar", "foo\x7Fbar", ".", "..", ".a", "a.", "a..b", "a.b..c", "a.>.b",
+		">.a", "a.b>", "a.>b", "a.*b", "a.b*", "a.*.",
+	]
+	for bad in alwaysBad {
+		t.Assert(EncodePub(bad, "", "x").IsErr(), "EncodePub must reject: " + bad)
+		t.Assert(EncodeSub(bad, "", "1").IsErr(), "EncodeSub must reject: " + bad)
+		t.Assert(EncodeHPub(bad, "", Headers.New(), "x").IsErr(), "EncodeHPub must reject: " + bad)
+		// For single-token malformed subjects (no space/tab field splitter), wire decoders must also reject them!
+		if !bad.Contains(" ") && !bad.Contains("\t") {
+			t.Assert(DecodeServerOp("MSG " + bad + " 1 1\r\nx\r\n").IsErr(), "DecodeServerOp MSG must reject: " + bad)
+			t.Assert(DecodeClientOp("SUB " + bad + " 1\r\n").IsErr(), "DecodeClientOp SUB must reject: " + bad)
+			t.Assert(DecodeClientOp("PUB " + bad + " 1\r\nx\r\n").IsErr(), "DecodeClientOp PUB must reject: " + bad)
+		}
+	}
+	// Extra whitespace-split token on wire (5 fields in MSG, 4 in SUB, 4 in PUB) must also fail decode.
+	t.Assert(DecodeServerOp("MSG foo bar 1 reply 1\r\nx\r\n").IsErr(), "5-field MSG must fail decode")
+	t.Assert(DecodeClientOp("SUB foo bar q 1\r\n").IsErr(), "4-field SUB must fail decode")
+	t.Assert(DecodeClientOp("PUB foo bar reply 1\r\nx\r\n").IsErr(), "4-field PUB must fail decode")
+
+	// Wildcards valid ONLY for SUB, forbidden for PUB/HPUB/MSG/HMSG/reply-to.
+	let wildcards: List[String] = ["*", ">", "a.*", "a.>", "a.*.b", "a.*.>", "*.*"]
+	for wc in wildcards {
+		t.Assert(EncodeSub(wc, "", "1").IsOk(), "EncodeSub must accept wildcard: " + wc)
+		t.Assert(DecodeClientOp("SUB " + wc + " 1\r\n").IsOk(), "DecodeClientOp SUB must accept wildcard: " + wc)
+		t.Assert(EncodePub(wc, "", "x").IsErr(), "EncodePub must reject wildcard: " + wc)
+		t.Assert(EncodePub("ok.subj", wc, "x").IsErr(), "EncodePub reply-to must reject wildcard: " + wc)
+		t.Assert(DecodeServerOp("MSG " + wc + " 1 1\r\nx\r\n").IsErr(), "MSG must reject wildcard subject: " + wc)
+		t.Assert(
+			DecodeServerOp("MSG ok.subj 1 " + wc + " 1\r\nx\r\n").IsErr(),
+			"MSG must reject wildcard reply-to: " + wc,
+		)
+	}
+}
+
+@Test
+fun TestNatsCrlfSmugglingAndHeaderInjectionGuards(t: ^testing.Test) {
+	let smugglePayloads: List[String] = [
+		"ok\r\nPUB pwned 0\r\n\r\n", "ok\rPUB pwned 0", "ok\nPUB pwned 0", "ok\0hidden",
+		"ok\x1Fctrl",
+	]
+	for evil in smugglePayloads {
+		// Subject smuggling
+		t.Assert(EncodePub(evil, "", "body").IsErr(), "PUB subject smuggling must fail")
+		t.Assert(EncodeHPub(evil, "", Headers.New(), "body").IsErr(), "HPUB subject smuggling must fail")
+		t.Assert(EncodeSub(evil, "", "1").IsErr(), "SUB subject smuggling must fail")
+		// Reply-to smuggling
+		t.Assert(EncodePub("orders.new", evil, "body").IsErr(), "PUB reply-to smuggling must fail")
+		t.Assert(EncodeHPub("orders.new", evil, Headers.New(), "body").IsErr(), "HPUB reply-to smuggling must fail")
+		// Queue-group & SID smuggling
+		t.Assert(EncodeSub("orders.*", evil, "1").IsErr(), "SUB queue-group smuggling must fail")
+		t.Assert(EncodeSub("orders.*", "workers", evil).IsErr(), "SUB sid smuggling must fail")
+		t.Assert(EncodeUnsub(evil, .None).IsErr(), "UNSUB sid smuggling must fail")
+		// Header key / value / status / description smuggling
+		var hKey = Headers.New()
+		hKey.Add(evil, "v")
+		t.Assert(FormatHeaders(hKey).IsErr(), "header key smuggling must fail")
+		var hVal = Headers.New()
+		hVal.Add("X-Test", evil)
+		t.Assert(FormatHeaders(hVal).IsErr(), "header value smuggling must fail")
+		let hStatus = Headers.WithStatus(evil, "OK")
+		t.Assert(FormatHeaders(hStatus).IsErr(), "header status smuggling must fail")
+		let hDesc = Headers.WithStatus("200", evil)
+		t.Assert(FormatHeaders(hDesc).IsErr(), "header description smuggling must fail")
+	}
+
+	// Header key containing space, tab, or colon must also fail closed.
+	var hSpace = Headers.New()
+	hSpace.Add("X Bad", "v")
+	t.Assert(FormatHeaders(hSpace).IsErr(), "header key with space must fail")
+	var hColon = Headers.New()
+	hColon.Add("X:Bad", "v")
+	t.Assert(FormatHeaders(hColon).IsErr(), "header key with colon must fail")
+
+	// ParseHeaders must reject embedded NUL byte.
+	t.Assert(ParseHeaders("NATS/1.0\r\nX-Key: val\0ue\r\n\r\n").IsErr(), "ParseHeaders must reject NUL")
+}
+
+@Test
+fun TestNatsOversizedPayloadCapsBeforeAlloc(t: ^testing.Test) {
+	// 1. MSG claiming 64 MiB + 1 bytes on a 25-byte buffer -> fails closed BEFORE alloc.
+	var dec = Decoder.New()
+	dec.FeedString("MSG orders.new 1 67108865\r\n")
+	match dec.DecodeNext() {
+		.Ok(_) => t.Fail("MSG > MAX_PAYLOAD_BYTES must fail closed")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol error for oversized MSG")
+	}
+
+	// 2. MSG claiming huge 1 TiB length -> fails closed immediately.
+	var decHuge = Decoder.New()
+	decHuge.FeedString("MSG orders.new 1 1099511627776\r\n")
+	t.Assert(decHuge.DecodeNext().IsErr(), "1 TiB MSG bomb must fail closed")
+
+	// 3. HMSG header > MAX_HEADER_BYTES (65537), total > MAX_PAYLOAD_BYTES, and hdr > total.
+	t.Assert(DecodeServerOp("HMSG a.b 1 65537 70000\r\n").IsErr(), "HMSG hdr > 64KiB must fail")
+	t.Assert(DecodeServerOp("HMSG a.b 1 20 67108865\r\n").IsErr(), "HMSG total > 64MiB must fail")
+	t.Assert(DecodeServerOp("HMSG a.b 1 100 50\r\n").IsErr(), "HMSG hdr > total must fail")
+
+	// 4. ClientDecoder PUB / HPUB oversized length bombs fail closed BEFORE alloc.
+	t.Assert(DecodeClientOp("PUB a.b 67108865\r\n").IsErr(), "PUB > 64MiB must fail closed")
+	t.Assert(DecodeClientOp("HPUB a.b 65537 70000\r\n").IsErr(), "HPUB hdr > 64KiB must fail closed")
+	t.Assert(DecodeClientOp("HPUB a.b 20 67108865\r\n").IsErr(), "HPUB total > 64MiB must fail closed")
+	t.Assert(DecodeClientOp("PUB a.b -1\r\n").IsErr(), "negative PUB length must fail closed")
+
+	// 5. Control line exceeding MAX_CONTROL_LINE_BYTES (4096) without CRLF -> fails closed immediately.
+	let sb = StringBuilder.WithCapacity(4200)
+	sb.Append("MSG ")
+	var i: I64 = 0
+	for i < 4100 {
+		sb.AppendByte(b'a')
+		i += 1
+	}
+	var decLine = Decoder.New()
+	decLine.FeedString(sb.Build())
+	t.Assert(decLine.DecodeNext().IsErr(), "oversized control line without CRLF must fail closed")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestNatsConcurrentTortureRaceStress(t: ^testing.Test) {
+	let hdrs = Headers.WithStatus("200", "OK")
+	let msgWire = t.AssertOk(EncodeMsg(Message{
+		subject: "events.tick"
+		sid: "7"
+		replyTo: "_INBOX.r1"
+		headers: .None
+		payload: "tick-payload-0123456789"
+	}))
+	let hmsgWire = t.AssertOk(EncodeHMsg(Message{
+		subject: "events.hdr"
+		sid: "8"
+		replyTo: ""
+		headers: .Some(hdrs)
+		payload: "hdr-payload"
+	}))
+
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 200 {
+				if let .Ok(.Msg(m)) = DecodeServerOp(msgWire) {
+					if m.subject == "events.tick" {
+						ok += 1
+					}
+				}
+				if let .Ok(.HMsg(m)) = DecodeServerOp(hmsgWire) {
+					if m.Status() == "200" {
+						ok += 1
+					}
+				}
+				if EncodePub("bad\r\nSUB x 1", "", "p").IsErr() {
+					ok += 1
+				}
+				if let .Ok(wire) = EncodePub("w." + wid.ToString() + ".i" + iter.ToString(), "", "hello") {
+					if let .Ok(.Pub{ subject: _; replyTo: _; payload }) = DecodeClientOp(wire) {
+						if payload == "hello" {
+							ok += 1
+						}
+					}
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 200 * 4)
+}

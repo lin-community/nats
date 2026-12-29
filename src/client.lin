@@ -141,6 +141,9 @@ def Client {
 		let inboxPrefix = if opts.inboxPrefix.Len() == 0 {
 			GenerateInboxPrefix()
 		} else {
+			if !IsValidSubject(opts.inboxPrefix + "1", false) {
+				return .Err(NatsError.InvalidArgument("inboxPrefix must produce valid NATS subjects"))
+			}
 			opts.inboxPrefix
 		}
 		let addrs = match net.Resolve(opts.host) {
@@ -332,6 +335,9 @@ def Client {
 		if payload.Len() >= 256 {
 			try ValidateSubject("subject", subject, false)
 			try ValidateOptionalSubject("replyTo", replyTo)
+			if payload.Len() > MAX_PAYLOAD_BYTES {
+				return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
+			}
 			let sb = StringBuilder.WithCapacity(24 + subject.Len() + replyTo.Len())
 			sb.Append("PUB ")
 			sb.Append(subject)
@@ -378,7 +384,13 @@ def Client {
 			try ValidateSubject("subject", subject, false)
 			try ValidateOptionalSubject("replyTo", replyTo)
 			let hdrWire = try FormatHeaders(headers)
+			if hdrWire.Len() > MAX_HEADER_BYTES {
+				return .Err(NatsError.InvalidArgument("HPUB header length exceeds maximum allowed size"))
+			}
 			let totalLen = hdrWire.Len() + payload.Len()
+			if totalLen > MAX_PAYLOAD_BYTES {
+				return .Err(NatsError.InvalidArgument("HPUB total length exceeds maximum allowed size"))
+			}
 			let sb = StringBuilder.WithCapacity(32 + subject.Len() + replyTo.Len() + hdrWire.Len())
 			sb.Append("HPUB ")
 			sb.Append(subject)

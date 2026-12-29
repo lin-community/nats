@@ -392,7 +392,19 @@ fun HasCrOrLf(s: String) -> Bool {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == b'\r' || b == b'\n' {
+		if b == b'\r' || b == b'\n' || b == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasControlByte(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7Fu8 {
 			return true
 		}
 		i += 1
@@ -402,8 +414,8 @@ fun HasCrOrLf(s: String) -> Bool {
 
 /// Formats `h` into the NATS header wire representation (`NATS/1.0 [status [desc]]\r\n...\r\n\r\n`).
 pub fun FormatHeaders(h: Headers) -> String ! NatsError {
-	if HasCrOrLf(h.status) || HasCrOrLf(h.description) {
-		return .Err(NatsError.InvalidArgument("header status/description must not contain CR or LF"))
+	if HasControlByte(h.status) || HasControlByte(h.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR, LF, NUL, or control bytes"))
 	}
 	let sb = StringBuilder.New()
 	sb.Append(HEADER_VERSION_PREFIX)
@@ -422,13 +434,14 @@ pub fun FormatHeaders(h: Headers) -> String ! NatsError {
 		if entry.key.Len() == 0 {
 			return .Err(NatsError.InvalidArgument("header key must not be empty"))
 		}
-		if HasCrOrLf(entry.key) || HasCrOrLf(entry.value) {
-			return .Err(NatsError.InvalidArgument("header key/value must not contain CR or LF"))
+		if HasControlByte(entry.key) || HasControlByte(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
 		}
 		var k = 0
 		for k < entry.key.Len() {
-			if entry.key.ByteAt(k) == b':' {
-				return .Err(NatsError.InvalidArgument("header key must not contain ':'"))
+			let kb = entry.key.ByteAt(k)
+			if kb == b':' || kb == b' ' || kb == b'\t' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':' or whitespace"))
 			}
 			k += 1
 		}
@@ -452,6 +465,13 @@ pub fun ParseHeaders(raw: String) -> Headers ! NatsError {
 	}
 	if raw.Slice(0, HEADER_VERSION_PREFIX.Len()) != HEADER_VERSION_PREFIX {
 		return .Err(NatsError.Protocol("NATS header block must start with NATS/1.0"))
+	}
+	var z = 0
+	for z < raw.Len() {
+		if raw.ByteAt(z) == 0u8 {
+			return .Err(NatsError.Protocol("NATS header block must not contain NUL bytes"))
+		}
+		z += 1
 	}
 	// Find first CRLF terminating the version/status line.
 	var firstEnd = -1

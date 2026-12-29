@@ -1,0 +1,145 @@
+//! Loopback `>= 64 KiB` `WriteVectoredPair` & `WriteNatsPubVectored`/`WriteNatsHPubVectored`
+//! torture tests and `NatsServerProtocol`/`NatsClientProtocol` hardening tests for `nats`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.testing
+
+fun MakeAsciiPayload(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((b'a' as I64 + (i * 7 + 3) % 26) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestNatsVectoredPair64KiBLoopbackAndProtocolGuards(t: ^testing.Test) {
+	// 1. NatsServerProtocol & NatsClientProtocol reject malformed/wildcard/empty-token subjects & huge lengths.
+	let sDec = NatsServerProtocol(MAX_PAYLOAD_BYTES).decode
+	let cDec = NatsClientProtocol(MAX_PAYLOAD_BYTES).decode
+	var rbBadSubj = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbBadSubj.Append("MSG a..b 1 2\r\nhi\r\n".Bytes()).IsOk())
+	t.Assert(sDec(var rbBadSubj).IsErr(), "NatsServerProtocol must reject empty-token MSG subject")
+
+	var rbBadWild = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbBadWild.Append("SUB a.>.b 1\r\n".Bytes()).IsOk())
+	t.Assert(cDec(var rbBadWild).IsErr(), "NatsClientProtocol must reject misplaced '>' in SUB")
+
+	var rbBomb = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbBomb.Append("MSG ok.subj 1 67108865\r\n".Bytes()).IsOk())
+	match sDec(var rbBomb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "oversized MSG must return LimitExceeded")
+		.Ok(_) => t.Fail("oversized MSG must fail closed")
+	}
+
+	// 2. Live loopback >= 64 KiB (80 KiB) vectored PUB, HPUB, and direct WriteVectoredPair round-trip.
+	var opts = SmartTransportOptions.Default()
+	opts.maxReadBufferBytes = 2_097_152
+
+	let proc = smart_socket.MessageProcessor[ClientOp].FromHandler { sess, op =>
+		match op {
+			.Pub{ subject: subj; replyTo: reply; payload: body } => {
+				let msg = Message{
+					subject: subj
+					sid: "1"
+					replyTo: reply
+					headers: .None
+					payload: body
+				}
+				if let .Ok(sh) = EncodeNatsMsgShared(msg) {
+					_ = sess.WriteShared(sh)
+				}
+			}
+			.HPub{ subject: subj; replyTo: reply; headers: hdrs; payload: body } => {
+				let msg = Message{
+					subject: subj
+					sid: "2"
+					replyTo: reply
+					headers: .Some(hdrs)
+					payload: body
+				}
+				if let .Ok(sh) = EncodeNatsMsgShared(msg) {
+					_ = sess.WriteShared(sh)
+				}
+			}
+			_ => {}
+		}
+	}
+
+	var srv = SmartNatsServer.New(opts, proc)
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = SmartNatsClient.New(opts, 16)
+	t.Assert(cli.Connect("127.0.0.1:" + (port as I64).ToString()).IsOk())
+	defer {
+		cli.Close()
+	}
+
+	let payloadLen: I64 = 81_920 // 80 KiB (>= 64 KiB)
+	let expectedBytes = MakeAsciiPayload(payloadLen)
+	let expectedStr = String.FromBytes(expectedBytes.AsSlice())
+
+	// 2a. SendPubVectored (3-segment WriteVectoredSegments).
+	var p1 = List[U8].WithCapacity(payloadLen)
+	p1.AppendSlice(expectedBytes.AsSlice())
+	t.Assert(cli.SendPubVectored("bench.vectored.pub", "", var p1).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	match t.AssertOk(cli.RecvOp(5_000)) {
+		.Msg(m) => {
+			t.Equal(m.subject, "bench.vectored.pub")
+			t.Equal(m.payload.Len(), payloadLen)
+			t.Equal(m.payload, expectedStr)
+		}
+		_ => t.Fail("expected echoed MSG for 80 KiB SendPubVectored")
+	}
+
+	// 2b. Direct session.WriteVectoredPair with [PUB header, 80 KiB payload + CRLF].
+	let sess = match cli.Session() {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing client session")
+			return
+		}
+	}
+	let hdrStr = "PUB bench.vectored.pair " + payloadLen.ToString() + "\r\n"
+	var head = List[U8].WithCapacity(hdrStr.Len())
+	head.AppendSlice(hdrStr.Bytes())
+	var bodyWithCrlf = List[U8].WithCapacity(payloadLen + 2)
+	bodyWithCrlf.AppendSlice(expectedBytes.AsSlice())
+	bodyWithCrlf.Push(b'\r')
+	bodyWithCrlf.Push(b'\n')
+	t.Assert(sess.WriteVectoredPair(var head, var bodyWithCrlf).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	match t.AssertOk(cli.RecvOp(5_000)) {
+		.Msg(m) => {
+			t.Equal(m.subject, "bench.vectored.pair")
+			t.Equal(m.payload.Len(), payloadLen)
+			t.Equal(m.payload, expectedStr)
+		}
+		_ => t.Fail("expected echoed MSG for 80 KiB WriteVectoredPair")
+	}
+
+	// 2c. WriteNatsHPubVectored >= 64 KiB with headers.
+	var hdrs = Headers.New()
+	hdrs.Add("X-Trace", "vectored-80k")
+	var p3 = List[U8].WithCapacity(payloadLen)
+	p3.AppendSlice(expectedBytes.AsSlice())
+	t.Assert(WriteNatsHPubVectored(sess, "bench.vectored.hpub", "", hdrs, var p3).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	match t.AssertOk(cli.RecvOp(5_000)) {
+		.HMsg(m) => {
+			t.Equal(m.subject, "bench.vectored.hpub")
+			t.Equal(m.Header("X-Trace") ?? "", "vectored-80k")
+			t.Equal(m.payload.Len(), payloadLen)
+			t.Equal(m.payload, expectedStr)
+		}
+		_ => t.Fail("expected echoed HMSG for 80 KiB WriteNatsHPubVectored")
+	}
+}
