@@ -364,10 +364,8 @@ def FrameBuffer {
 			let pos = self.pos
 			let buf = self.buf
 			fixed (buf) {
-				// SAFETY: `buf` is GC-pinned by `fixed (buf)` for the full lifetime of `p`;
-				// `p` is 1-byte aligned (`*U8`); `0 < pos < buf.Len()` and `rem == buf.Len() - pos`,
-				// so `[p, p + rem)` and `[p + pos, p + pos + rem)` lie within `[0, buf.Len()) <= buf.Cap()`,
-				// `mem.Move` safely handles overlapping regions, and `SetLen(rem)` preserves `0 < rem <= buf.Cap()`.
+				// SAFETY: `buf` is GC-pinned (`*U8` 1-byte aligned); `0 < pos < buf.Len()` and `rem == buf.Len() - pos`
+				// keep both `mem.Move` ranges within `[0, buf.Len()) <= buf.Cap()`, and `SetLen(rem)` keeps `0 < rem <= buf.Cap()`.
 				unsafe {
 					let p = buf.AsPtr() as *U8
 					mem.Move(p, p + pos, rem)

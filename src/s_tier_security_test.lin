@@ -1,0 +1,236 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestMalformedProtocolAndOversizePayloadNegativeMatrix(t: ^testing.Test) {
+	// 1. Bare LF, bare CR, unknown verb, malformed MSG/HMSG/INFO frames.
+	let badServerFrames: List[String] = [
+		"PING\n",
+		"PING\rX",
+		"BOGUS 1 2\r\n",
+		"MSG onlytwo\r\n",
+		"MSG foo 1 -5\r\n\r\n",
+		"MSG foo 1 abc\r\n\r\n",
+		"MSG foo 1 4\r\nabcdXX",
+		"HMSG foo 1 20 10\r\n0123456789\r\n",
+		"HMSG foo 1 12 12\r\nBADHDR/1.0\r\n\r\n",
+		"INFO not-json\r\n",
+		"INFO [1,2,3]\r\n",
+	]
+	for raw in badServerFrames {
+		match DecodeServerOp(raw) {
+			.Ok(_) => t.Fail("expected Protocol error for bad server frame: " + raw)
+			.Err(e) => t.Assert(e.kind == .Protocol, "expected .Protocol for frame, got " + e.ToString())
+		}
+	}
+
+	// 2. Oversize payload cap enforcement via DecodeMsgSpanWithLimit.
+	let wire = "MSG orders.created 7 16\r\n0123456789abcdef\r\n"
+	let wireBytes = List[U8].WithCapacity(wire.Len())
+	wireBytes.AppendSlice(wire.Bytes())
+	match DecodeMsgSpanWithLimit(wireBytes.AsSlice(), 0, 8) {
+		.Ok(_) => t.Fail("expected Protocol error when payload exceeds maxPayloadBytes")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected .Protocol for oversize payload")
+	}
+	match DecodeMsgSpanWithLimit(wireBytes.AsSlice(), 0, 16) {
+		.Ok(.Some(sp)) => {
+			t.Equal(sp.payloadLen, 16)
+			t.Equal(sp.nextPos, wireBytes.Len())
+		}
+		.Ok(.None) => t.Fail("expected complete MsgSpan at exact limit")
+		.Err(e) => t.Fail("unexpected error at exact limit: " + e.ToString())
+	}
+
+	// 3. Oversize control line (> MAX_CONTROL_LINE_BYTES) rejected cleanly without panic.
+	let sb = StringBuilder.New()
+	sb.Append("MSG ")
+	var i: I64 = 0
+	for i < 5000 {
+		sb.Append("a")
+		i += 1
+	}
+	sb.Append(" 1 0\r\n\r\n")
+	var dec = Decoder.New()
+	dec.FeedString(sb.Build())
+	match dec.DecodeNext() {
+		.Ok(_) => t.Fail("expected Protocol error for oversize control line")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected .Protocol for oversize control line")
+	}
+
+	// 4. Malformed client frames rejected by ClientDecoder.
+	let badClientFrames: List[String] = [
+		"PUB foo 4\n1234\r\n",
+		"PUB foo -1\r\n\r\n",
+		"HPUB foo 16 10\r\n0123456789\r\n",
+		"SUB\r\n",
+		"UNSUB\r\n",
+		"UNKNOWN\r\n",
+	]
+	for raw in badClientFrames {
+		match DecodeClientOp(raw) {
+			.Ok(_) => t.Fail("expected Protocol error for bad client frame: " + raw)
+			.Err(e) => t.Assert(e.kind == .Protocol, "expected .Protocol for client frame, got " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestSubjectAndHeaderInjectionRejection(t: ^testing.Test) {
+	// Publish subjects must reject wildcards, empty/dot-edge tokens, whitespace, and CRLF smuggling.
+	let badPubSubjects: List[String] = [
+		"", ".leading", "trailing.", "double..dot", "orders.*", "orders.>",
+		"orders.created\r\nPING", "orders created", "orders\tcreated",
+	]
+	for subj in badPubSubjects {
+		match EncodePub(subj, "", "ok") {
+			.Ok(_) => t.Fail("EncodePub must reject invalid subject: " + subj)
+			.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for subject")
+		}
+	}
+
+	// CRLF smuggling in reply-to and headers must be rejected.
+	match EncodePub("orders.ok", "reply\r\nPUB pwn 1\r\nx", "ok") {
+		.Ok(_) => t.Fail("EncodePub must reject CRLF in replyTo")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	var badHdr = Headers.New()
+	badHdr.Add("X-Evil\r\nInjected", "val")
+	match EncodeHPub("orders.ok", "", badHdr, "body") {
+		.Ok(_) => t.Fail("EncodeHPub must reject CRLF in header key")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	var badVal = Headers.New()
+	badVal.Add("X-Ok", "val\r\nPUB pwn 1\r\nx")
+	match EncodeHPub("orders.ok", "", badVal, "body") {
+		.Ok(_) => t.Fail("EncodeHPub must reject CRLF in header value")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
+	// Invalid SUB wildcard placement ('>' not terminal, partial wildcard token).
+	let badSubs: List[String] = ["a.>.b", "a.b*", "a.*b", "", "a..b"]
+	for sub in badSubs {
+		match EncodeSub(sub, "", "1") {
+			.Ok(_) => t.Fail("EncodeSub must reject invalid filter: " + sub)
+			.Err(e) => t.Assert(e.kind == .InvalidArgument)
+		}
+	}
+}
+
+@Test
+fun TestConcurrentCodecAndStreamCompactionParity(t: ^testing.Test) {
+	let workers: I64 = 6
+	let rounds: I64 = 40
+	let doneCh = Channel[String].New(workers)
+
+	var wId: I64 = 0
+	for wId < workers {
+		let id = wId
+		_ = spawn {
+			var dec = Decoder.New()
+			var cdec = ClientDecoder.New()
+			let wire = List[U8].WithCapacity(2048)
+			var errMsg = ""
+			var r: I64 = 0
+			for r < rounds && errMsg == "" {
+				let subj = "svc.w" + id.ToString() + ".r" + r.ToString()
+				let payload = "payload-worker-" + id.ToString() + "-round-" + r.ToString() + "-0123456789abcdef"
+
+				// 1. EncodeHPubInto -> ClientDecoder chunked decode
+				var hdrs = Headers.New()
+				hdrs.Add("X-Worker", id.ToString())
+				hdrs.Add("X-Round", r.ToString())
+				wire.Clear()
+				match EncodeHPubInto(subj, "inbox." + id.ToString(), hdrs, payload.Bytes(), wire) {
+					.Ok(_) => {}
+					.Err(e) => {
+						errMsg = "EncodeHPubInto: " + e.ToString()
+						break
+					}
+				}
+				let mid = wire.Len() / 2
+				cdec.Feed(wire.AsSlice()[0..mid])
+				match cdec.DecodeNext() {
+					.Ok(.None) => {}
+					.Ok(.Some(_)) => {
+						errMsg = "unexpected early client op"
+						break
+					}
+					.Err(e) => {
+						errMsg = "chunk1 cdec: " + e.ToString()
+						break
+					}
+				}
+				cdec.Feed(wire.AsSlice()[mid..wire.Len()])
+				match cdec.DecodeNext() {
+					.Ok(.Some(.HPub(sub2, _, h2, p2))) => {
+						if sub2 != subj || p2 != payload || h2.Get("x-worker") ?? "" != id.ToString() {
+							errMsg = "HPub roundtrip mismatch"
+							break
+						}
+					}
+					_ => {
+						errMsg = "expected HPub op"
+						break
+					}
+				}
+
+				// 2. EncodeHMsg -> DecodeMsgSpan + chunked Decoder (exercises MaybeCompact unsafe mem.Move)
+				let msg = Message{
+					subject: subj
+					sid: "s" + id.ToString()
+					replyTo: "reply." + id.ToString()
+					headers: .Some(hdrs)
+					payload: payload
+				}
+				let hmsgWireStr = match EncodeHMsg(msg) {
+					.Ok(s) => s
+					.Err(e) => {
+						errMsg = "EncodeHMsg: " + e.ToString()
+						break
+					}
+				}
+				wire.Clear()
+				wire.AppendSlice(hmsgWireStr.Bytes())
+				match DecodeMsgSpan(wire.AsSlice(), 0) {
+					.Ok(.Some(sp)) => {
+						if !sp.isHMsg || sp.payloadLen != payload.Len() || sp.nextPos != wire.Len() {
+							errMsg = "DecodeMsgSpan len mismatch"
+							break
+						}
+					}
+					_ => {
+						errMsg = "DecodeMsgSpan failed"
+						break
+					}
+				}
+				dec.FeedBytes(wire)
+				match dec.DecodeNext() {
+					.Ok(.Some(.HMsg(got))) => {
+						if got.subject != subj || got.payload != payload {
+							errMsg = "HMsg roundtrip mismatch"
+							break
+						}
+					}
+					_ => {
+						errMsg = "expected HMsg op"
+						break
+					}
+				}
+				r += 1
+			}
+			_ = doneCh.TrySend(errMsg)
+		}
+
+		wId += 1
+	}
+
+	var done: I64 = 0
+	for done < workers {
+		match <-doneCh {
+			.Some(msg) => t.Equal(msg, "")
+			.None => t.Fail("worker channel closed unexpectedly")
+		}
+		done += 1
+	}
+}

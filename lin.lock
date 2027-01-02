@@ -14,9 +14,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
+rev = "a16e4eafc3059c1f6141ad88fc5a2943bedf5ca9"
 pkg = "lin-community/smart-socket"
-version = "0.2.9"
+version = "0.2.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
