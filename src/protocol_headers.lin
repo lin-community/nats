@@ -1,0 +1,384 @@
+//! NATS `NATS/1.0` message header data structures, formatter, and parser.
+
+import std.strings
+
+const HEADER_VERSION_PREFIX: String = "NATS/1.0"
+
+@NoGC
+fun AsciiEqualFoldStr(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let n = ab.Len()
+	if n != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var ca = ab[i]
+		var cb = bb[i]
+		if ca != cb {
+			if ca >= b'A' && ca <= b'Z' {
+				ca = ca + 32u8
+			}
+			if cb >= b'A' && cb <= b'Z' {
+				cb = cb + 32u8
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+/// A single key-value entry in a NATS message header block.
+pub struct HeaderEntry {
+	pub key: String
+	pub value: String
+}
+
+/// NATS message headers (`NATS/1.0\r\nKey: Value\r\n...\r\n\r\n`).
+///
+/// Supports optional status code and description on the version line
+/// (for example `NATS/1.0 503 No Responders`) as well as multi-value headers.
+pub struct Headers {
+	pub status: String
+	pub description: String
+	pub entries: List[HeaderEntry]
+}
+
+def Headers {
+	/// Creates an empty `Headers` container with no status line.
+	pub fun New() -> Headers {
+		Headers{ status: ""; description: ""; entries: [] }
+	}
+
+	/// Creates a `Headers` container with a status code and optional description.
+	pub fun WithStatus(status: String, description: String) -> Headers {
+		Headers{ status: status; description: description; entries: [] }
+	}
+
+	/// Appends a header `(key, value)` pair, preserving any existing entries with the same key.
+	pub fun Add(var self, key: String, value: String) {
+		self.entries.Push(HeaderEntry{ key: key; value: value })
+	}
+
+	/// Replaces all existing entries matching `key` (case-insensitive) with a single `(key, value)` pair.
+	pub fun Set(var self, key: String, value: String) {
+		_ = self.Del(key)
+		self.entries.Push(HeaderEntry{ key: key; value: value })
+	}
+
+	/// Returns the first value matching `key` (case-insensitive), or `.None` if absent.
+	pub fun Get(self, key: String) -> ?String {
+		var i = 0
+		for i < self.entries.Len() {
+			if AsciiEqualFoldStr(self.entries[i].key, key) {
+				return .Some(self.entries[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all values matching `key` (case-insensitive) in insertion order.
+	pub fun GetAll(self, key: String) -> List[String] {
+		let out: List[String] = []
+		var i = 0
+		for i < self.entries.Len() {
+			if AsciiEqualFoldStr(self.entries[i].key, key) {
+				out.Push(self.entries[i].value)
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Returns `true` if at least one entry matches `key` (case-insensitive).
+	pub fun Has(self, key: String) -> Bool {
+		match self.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Removes all entries matching `key` (case-insensitive). Returns `true` if any were removed.
+	pub fun Del(var self, key: String) -> Bool {
+		let kept: List[HeaderEntry] = []
+		var removed = false
+		var i = 0
+		for i < self.entries.Len() {
+			if AsciiEqualFoldStr(self.entries[i].key, key) {
+				removed = true
+			} else {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		if removed {
+			self.entries = kept
+		}
+		removed
+	}
+
+	/// Returns the total number of header entries.
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` if there are no header entries and no status code.
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0 && self.status.Len() == 0
+	}
+
+	/// Formats this header block into the NATS wire format (`NATS/1.0...\r\n...\r\n\r\n`).
+	pub fun Encode(self) -> String ! NatsError {
+		FormatHeaders(self)
+	}
+}
+
+@NoGC
+fun HasControlByte(s: String) -> Bool {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Appends the formatted NATS header block (`NATS/1.0 [status [desc]]\r\n...\r\n\r\n`) directly
+/// into reusable buffer `out` with zero heap allocations when `out` has sufficient capacity.
+pub fun FormatHeadersInto(h: Headers, out: List[U8]) -> Unit ! NatsError {
+	if HasControlByte(h.status) || HasControlByte(h.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR, LF, NUL, or control bytes"))
+	}
+	let startLen = out.Len()
+	var est: I64 = 12 + h.status.Len() + h.description.Len() + 4
+	var i: I64 = 0
+	for i < h.entries.Len() {
+		let entry = h.entries[i]
+		if entry.key.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("header key must not be empty"))
+		}
+		let kraw = entry.key.Bytes()
+		var k: I64 = 0
+		for k < kraw.Len() {
+			let kb = kraw[k]
+			if kb < 0x20u8 || kb == 0x7Fu8 {
+				return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+			}
+			if kb == b':' || kb == b' ' || kb == b'\t' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':' or whitespace"))
+			}
+			k += 1
+		}
+		if HasControlByte(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+		}
+		est += entry.key.Len() + entry.value.Len() + 4
+		i += 1
+	}
+	if out.Cap() - startLen < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice(HEADER_VERSION_PREFIX.Bytes())
+	if h.status.Len() > 0 {
+		out.Push(b' ')
+		out.AppendSlice(h.status.Bytes())
+		if h.description.Len() > 0 {
+			out.Push(b' ')
+			out.AppendSlice(h.description.Bytes())
+		}
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	i = 0
+	for i < h.entries.Len() {
+		let entry = h.entries[i]
+		out.AppendSlice(entry.key.Bytes())
+		out.Push(b':')
+		out.Push(b' ')
+		out.AppendSlice(entry.value.Bytes())
+		out.Push(b'\r')
+		out.Push(b'\n')
+		i += 1
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Formats `h` into the NATS header wire representation (`NATS/1.0 [status [desc]]\r\n...\r\n\r\n`).
+pub fun FormatHeaders(h: Headers) -> String ! NatsError {
+	if HasControlByte(h.status) || HasControlByte(h.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR, LF, NUL, or control bytes"))
+	}
+	var est: I64 = 12 + h.status.Len() + h.description.Len() + 4
+	var i: I64 = 0
+	for i < h.entries.Len() {
+		est += h.entries[i].key.Len() + h.entries[i].value.Len() + 4
+		i += 1
+	}
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append(HEADER_VERSION_PREFIX)
+	if h.status.Len() > 0 {
+		sb.AppendByte(b' ')
+		sb.Append(h.status)
+		if h.description.Len() > 0 {
+			sb.AppendByte(b' ')
+			sb.Append(h.description)
+		}
+	}
+	sb.Append("\r\n")
+	i = 0
+	for i < h.entries.Len() {
+		let entry = h.entries[i]
+		if entry.key.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("header key must not be empty"))
+		}
+		if HasControlByte(entry.key) || HasControlByte(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+		}
+		var k = 0
+		for k < entry.key.Len() {
+			let kb = entry.key.ByteAt(k)
+			if kb == b':' || kb == b' ' || kb == b'\t' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':' or whitespace"))
+			}
+			k += 1
+		}
+		sb.Append(entry.key)
+		sb.Append(": ")
+		sb.Append(entry.value)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Parses a NATS header block (`NATS/1.0 [status [desc]]\r\nKey: Value\r\n...\r\n\r\n`).
+pub fun ParseHeaders(raw: String) -> Headers ! NatsError {
+	if raw.Len() > MAX_HEADER_BYTES {
+		return .Err(NatsError.Protocol("NATS header block exceeds maximum length"))
+	}
+	if raw.Len() < HEADER_VERSION_PREFIX.Len() + 4 {
+		return .Err(NatsError.Protocol("NATS header block too short"))
+	}
+	if raw.Slice(0, HEADER_VERSION_PREFIX.Len()) != HEADER_VERSION_PREFIX {
+		return .Err(NatsError.Protocol("NATS header block must start with NATS/1.0"))
+	}
+	var z = 0
+	for z < raw.Len() {
+		if raw.ByteAt(z) == 0u8 {
+			return .Err(NatsError.Protocol("NATS header block must not contain NUL bytes"))
+		}
+		z += 1
+	}
+	// Find first CRLF terminating the version/status line.
+	var firstEnd = -1
+	var i = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b == b'\r' {
+			if i + 1 >= raw.Len() || raw.ByteAt(i + 1) != b'\n' {
+				return .Err(NatsError.Protocol("expected LF after CR in NATS header line"))
+			}
+			firstEnd = i
+			break
+		}
+		if b == b'\n' {
+			return .Err(NatsError.Protocol("unexpected bare LF in NATS header line"))
+		}
+		i += 1
+	}
+	if firstEnd < 0 {
+		return .Err(NatsError.Protocol("missing CRLF in NATS header version line"))
+	}
+
+	var headers = Headers.New()
+	let restOfVersion = raw.Slice(HEADER_VERSION_PREFIX.Len(), firstEnd).Trim()
+	if restOfVersion.Len() > 0 {
+		var sp = -1
+		var s = 0
+		for s < restOfVersion.Len() {
+			let b = restOfVersion.ByteAt(s)
+			if b == b' ' || b == b'\t' {
+				sp = s
+				break
+			}
+			s += 1
+		}
+		if sp < 0 {
+			headers.status = restOfVersion
+		} else {
+			headers.status = restOfVersion.Slice(0, sp)
+			headers.description = restOfVersion.Slice(sp + 1, restOfVersion.Len()).Trim()
+		}
+	}
+
+	var pos = firstEnd + 2
+	var foundEnd = false
+	for pos < raw.Len() {
+		var lineEnd = -1
+		var j = pos
+		for j < raw.Len() {
+			let b = raw.ByteAt(j)
+			if b == b'\r' {
+				if j + 1 >= raw.Len() || raw.ByteAt(j + 1) != b'\n' {
+					return .Err(NatsError.Protocol("expected LF after CR in NATS header entry"))
+				}
+				lineEnd = j
+				break
+			}
+			if b == b'\n' {
+				return .Err(NatsError.Protocol("unexpected bare LF in NATS header entry"))
+			}
+			j += 1
+		}
+		if lineEnd < 0 {
+			return .Err(NatsError.Protocol("unterminated NATS header line"))
+		}
+		if lineEnd == pos {
+			// Empty line terminates header block.
+			pos = lineEnd + 2
+			foundEnd = true
+			break
+		}
+		let line = raw.Slice(pos, lineEnd)
+		var colon = -1
+		var c = 0
+		for c < line.Len() {
+			if line.ByteAt(c) == b':' {
+				colon = c
+				break
+			}
+			c += 1
+		}
+		if colon <= 0 {
+			return .Err(NatsError.Protocol("invalid NATS header line (missing key:value): " + line))
+		}
+		let key = line.Slice(0, colon).Trim()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+		if key.Len() == 0 {
+			return .Err(NatsError.Protocol("empty NATS header key"))
+		}
+		headers.Add(key, val)
+		pos = lineEnd + 2
+	}
+
+	if !foundEnd {
+		return .Err(NatsError.Protocol("NATS header block missing terminating blank CRLF line"))
+	}
+	if pos != raw.Len() {
+		return .Err(NatsError.Protocol("trailing bytes after NATS header block"))
+	}
+	.Ok(headers)
+}

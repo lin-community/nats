@@ -1,0 +1,408 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` transport options, error mapping,
+//! SIMD `ReadBuffer` probes, and server-to-client `NatsServerProtocol`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.strings
+
+/// Configuration options for `SmartNatsServer` and `SmartNatsClient`.
+pub struct SmartTransportOptions {
+	pub maxControlLineBytes: I64 = MAX_CONTROL_LINE_BYTES
+	pub maxPayloadBytes: I64 = MAX_PAYLOAD_BYTES
+	pub readBufferBytes: I64 = 16_384
+	pub maxReadBufferBytes: I64 = 2_097_152
+	pub writeQueueCap: I64 = 256
+	pub writeBatchMaxBytes: I64 = 65_536
+	pub maxSessions: I64 = 10_000
+	pub readIdleMs: I64 = 0
+	pub writeIdleMs: I64 = 0
+	pub idleScanMs: I64 = 0
+	pub backpressure: smart_socket.BackpressurePolicy = .Block
+	pub noDelay: Bool = true
+}
+
+def SmartTransportOptions {
+	/// Returns default high-throughput NATS `smart-socket` transport options.
+	pub fun Default() -> SmartTransportOptions {
+		SmartTransportOptions{}
+	}
+
+	/// Returns a copy configured with bounded outbound write-queue backpressure.
+	pub fun WithBackpressure(
+		self,
+		queueCap: I64,
+		batchMaxBytes: I64,
+		policy: smart_socket.BackpressurePolicy,
+	) -> SmartTransportOptions {
+		var next = self
+		next.writeQueueCap = queueCap
+		next.writeBatchMaxBytes = batchMaxBytes
+		next.backpressure = policy
+		next
+	}
+
+	/// Returns a copy configured with idle scanner thresholds for NATS heartbeat plugins.
+	pub fun WithIdleTimeouts(self, readIdleMs: I64, writeIdleMs: I64, idleScanMs: I64) -> SmartTransportOptions {
+		var next = self
+		next.readIdleMs = readIdleMs
+		next.writeIdleMs = writeIdleMs
+		next.idleScanMs = idleScanMs
+		next
+	}
+
+	/// Converts these options into `smart_socket.ServerOptions`.
+	pub fun ToServerOptions(self) -> smart_socket.ServerOptions {
+		smart_socket.ServerOptions{
+			readBufferBytes: self.readBufferBytes
+			maxReadBufferBytes: self.maxReadBufferBytes
+			writeQueueCap: self.writeQueueCap
+			writeBatchMaxBytes: self.writeBatchMaxBytes
+			maxSessions: self.maxSessions
+			readIdleMs: self.readIdleMs
+			writeIdleMs: self.writeIdleMs
+			idleScanMs: self.idleScanMs
+			backpressure: self.backpressure
+			noDelay: self.noDelay
+			tlsServer: .None
+		}
+	}
+}
+
+fun EffectiveNatsPayloadLimit(maxPayloadBytes: I64) -> I64 {
+	if maxPayloadBytes > 0 && maxPayloadBytes <= MAX_PAYLOAD_BYTES {
+		maxPayloadBytes
+	} else {
+		MAX_PAYLOAD_BYTES
+	}
+}
+
+fun EffectiveNatsLineLimit(maxControlLineBytes: I64) -> I64 {
+	if maxControlLineBytes > 0 && maxControlLineBytes <= MAX_CONTROL_LINE_BYTES {
+		maxControlLineBytes
+	} else {
+		MAX_CONTROL_LINE_BYTES
+	}
+}
+
+fun MapSocketError(e: smart_socket.SocketError) -> NatsError {
+	match e.kind {
+		.Protocol => NatsError.Protocol("nats smart-socket: " + e.ToString())
+		.LimitExceeded => NatsError.Protocol("nats smart-socket: " + e.ToString())
+		.Timeout => NatsError.Timeout("nats smart-socket: " + e.ToString())
+		.Closed => NatsError.Closed("nats smart-socket: " + e.ToString())
+		.InvalidInput => NatsError.InvalidArgument("nats smart-socket: " + e.ToString())
+		.InvalidConfig => NatsError.InvalidArgument("nats smart-socket: " + e.ToString())
+		_ => NatsError.Io("nats smart-socket: " + e.ToString())
+	}
+}
+
+/// Probes a `\r\n`-terminated NATS control line directly on `ReadBuffer` using SIMD `FindByte`.
+/// Does NOT advance the buffer cursor; returns `.Some(.(line, nextOffset))` when complete.
+fun ProbeControlLine(
+	buf: smart_socket.ReadBuffer,
+	maxLineBytes: I64,
+) -> ?struct(String, I64) ! smart_socket.SocketError {
+	let rem = buf.ReadableLen()
+	if rem == 0 {
+		return .Ok(.None)
+	}
+	let crOpt = buf.FindByte(b'\r')
+	let lfOpt = buf.FindByte(b'\n')
+	match lfOpt {
+		.Some(lfIdx) => {
+			if lfIdx == 0 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "unexpected bare LF without CR in NATS control line"))
+			}
+			match crOpt {
+				.Some(crIdx) => {
+					if crIdx != lfIdx - 1 {
+						return .Err(smart_socket.SocketError.New(.Protocol, "expected LF immediately after CR in NATS control line"))
+					}
+				}
+				.None => return .Err(smart_socket.SocketError.New(.Protocol, "unexpected bare LF without CR in NATS control line"))
+			}
+			let lineLen = lfIdx - 1
+			if lineLen > maxLineBytes {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "NATS control line exceeds maximum length"))
+			}
+			let line = String.FromBytes(buf.PeekSlice(0, lineLen))
+			.Ok(.Some(.(line, lfIdx + 1)))
+		}
+		.None => {
+			match crOpt {
+				.Some(crIdx) => {
+					if crIdx > maxLineBytes {
+						return .Err(smart_socket.SocketError.New(.LimitExceeded, "NATS control line exceeds maximum length"))
+					}
+					if crIdx + 1 < rem {
+						return .Err(smart_socket.SocketError.New(.Protocol, "expected LF after CR in NATS control line"))
+					}
+				}
+				.None => {
+					if rem > maxLineBytes {
+						return .Err(smart_socket.SocketError.New(.LimitExceeded, "NATS control line exceeds maximum length"))
+					}
+				}
+			}
+			.Ok(.None)
+		}
+	}
+}
+
+/// Probes an exact `payloadLen`-byte block followed by `\r\n` starting at `bodyOff` inside `buf`.
+fun ProbePayloadCrlf(
+	buf: smart_socket.ReadBuffer,
+	bodyOff: I64,
+	payloadLen: I64,
+) -> ?struct(String, I64) ! smart_socket.SocketError {
+	let rem = buf.ReadableLen()
+	let totalLen = bodyOff + payloadLen + 2
+	if rem < totalLen {
+		return .Ok(.None)
+	}
+	let tail = buf.PeekSlice(bodyOff + payloadLen, totalLen)
+	if tail[0] != b'\r' || tail[1] != b'\n' {
+		return .Err(smart_socket.SocketError.New(.Protocol, "missing CRLF terminator after NATS payload"))
+	}
+	let data = if payloadLen == 0 {
+		""
+	} else {
+		String.FromBytes(buf.PeekSlice(bodyOff, bodyOff + payloadLen))
+	}
+	.Ok(.Some(.(data, totalLen)))
+}
+
+/// Returns a `smart_socket.Protocol[ServerOp]` decoding server-to-client NATS frames directly
+/// from `smart_socket.ReadBuffer` using SIMD `\r\n` scanning and zero-copy payload probing.
+pub fun NatsServerProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[ServerOp] {
+	let payloadLimit = EffectiveNatsPayloadLimit(maxPayloadBytes)
+	let lineLimit = EffectiveNatsLineLimit(MAX_CONTROL_LINE_BYTES)
+	smart_socket.Protocol[ServerOp]{
+		decode: (var buf) => {
+			let rem = buf.ReadableLen()
+			if rem == 0 {
+				return .Ok(.None)
+			}
+			let sl = buf.ReadableSlice()
+			// Zero-intermediate-alloc fast path for MSG / HMSG frames directly on ReadBuffer slice.
+			if rem >= 4 {
+				let b0 = sl[0]
+				let isMsg = (b0 == b'M' || b0 == b'm') && (sl[1] == b'S' || sl[1] == b's') &&
+					(sl[2] == b'G' || sl[2] == b'g') && (sl[3] == b' ' || sl[3] == b'\t')
+				let isHMsg = rem >= 5 && (b0 == b'H' || b0 == b'h') && (sl[1] == b'M' || sl[1] == b'm') &&
+					(sl[2] == b'S' || sl[2] == b's') && (sl[3] == b'G' || sl[3] == b'g') &&
+					(sl[4] == b' ' || sl[4] == b'\t')
+				if isMsg || isHMsg {
+					let spOpt = match DecodeMsgSpanWithLimit(sl, 0, payloadLimit) {
+						.Ok(o) => o
+						.Err(e) => {
+							if e.message.Contains("exceeds limit") || e.message.Contains("maximum length") {
+								return .Err(smart_socket.SocketError.New(.LimitExceeded, e.ToString()))
+							}
+							return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+						}
+					}
+					let sp = match spOpt {
+						.Some(s) => s
+						.None => return .Ok(.None)
+					}
+					let subject = String.FromBytes(sl[sp.subjectStart..sp.subjectStart + sp.subjectLen])
+					let sid = String.FromBytes(sl[sp.sidStart..sp.sidStart + sp.sidLen])
+					let replyTo = if sp.replyLen > 0 {
+						String.FromBytes(sl[sp.replyStart..sp.replyStart + sp.replyLen])
+					} else {
+						""
+					}
+					let payload = if sp.payloadLen > 0 {
+						String.FromBytes(sl[sp.payloadStart..sp.payloadStart + sp.payloadLen])
+					} else {
+						""
+					}
+					if !sp.isHMsg {
+						buf.Consume(sp.nextPos)
+						return .Ok(.Some(.Msg(Message{
+							subject: subject
+							sid: sid
+							replyTo: replyTo
+							headers: .None
+							payload: payload
+						})))
+					}
+					let hdrRaw = String.FromBytes(sl[sp.headerStart..sp.headerStart + sp.headerLen])
+					let headers = match ParseHeaders(hdrRaw) {
+						.Ok(h) => h
+						.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+					}
+					buf.Consume(sp.nextPos)
+					return .Ok(.Some(.HMsg(Message{
+						subject: subject
+						sid: sid
+						replyTo: replyTo
+						headers: .Some(headers)
+						payload: payload
+					})))
+				}
+			}
+			let probed = try ProbeControlLine(buf, lineLimit)
+			let .(line, bodyOff) = match probed {
+				.Some(pair) => pair
+				.None => return .Ok(.None)
+			}
+			if line.Len() == 0 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "empty NATS control line"))
+			}
+			let parsed = SplitOpAndRest(line)
+			let kw = parsed.kw
+			let rest = parsed.rest
+			if kw == "PING" {
+				if rest.Trim().Len() > 0 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "unexpected arguments after PING"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Ping))
+			}
+			if kw == "PONG" {
+				if rest.Trim().Len() > 0 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "unexpected arguments after PONG"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Pong))
+			}
+			if kw == "+OK" {
+				if rest.Trim().Len() > 0 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "unexpected arguments after +OK"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Ok))
+			}
+			if kw == "-ERR" {
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Err(UnquoteErrMessage(rest))))
+			}
+			if kw == "INFO" {
+				let info = match ServerInfo.ParseJson(rest) {
+					.Ok(v) => v
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Info(info)))
+			}
+			if kw == "MSG" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 3 && fields.Len() != 4 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "MSG expects 3 or 4 arguments"))
+				}
+				let subject = fields[0]
+				let sid = fields[1]
+				let replyTo = if fields.Len() == 4 { fields[2] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG subject"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG sid"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG reply-to subject"))
+				}
+				let lenStr = if fields.Len() == 4 {
+					fields[3]
+				} else {
+					fields[2]
+				}
+				let payloadLen = match ParseStrictNonNegI64(lenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid MSG payload length: " + lenStr))
+				}
+				if payloadLen > payloadLimit {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "MSG payload length exceeds limit"))
+				}
+				let bodyRes = try ProbePayloadCrlf(buf, bodyOff, payloadLen)
+				let .(payload, totalLen) = match bodyRes {
+					.Some(pair) => pair
+					.None => return .Ok(.None)
+				}
+				buf.Consume(totalLen)
+				return .Ok(.Some(.Msg(Message{
+					subject: subject
+					sid: sid
+					replyTo: replyTo
+					headers: .None
+					payload: payload
+				})))
+			}
+			if kw == "HMSG" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 4 && fields.Len() != 5 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "HMSG expects 4 or 5 arguments"))
+				}
+				let subject = fields[0]
+				let sid = fields[1]
+				let replyTo = if fields.Len() == 5 { fields[2] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG subject"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG sid"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG reply-to subject"))
+				}
+				let hdrLenStr = if fields.Len() == 5 {
+					fields[3]
+				} else {
+					fields[2]
+				}
+				let totalLenStr = if fields.Len() == 5 {
+					fields[4]
+				} else {
+					fields[3]
+				}
+				let hdrLen = match ParseStrictNonNegI64(hdrLenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG header length"))
+				}
+				let totalPayloadLen = match ParseStrictNonNegI64(totalLenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid HMSG total length"))
+				}
+				if totalPayloadLen > payloadLimit {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "HMSG total length exceeds limit"))
+				}
+				if hdrLen > MAX_HEADER_BYTES {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "HMSG header length exceeds limit"))
+				}
+				if hdrLen > totalPayloadLen {
+					return .Err(smart_socket.SocketError.New(.Protocol, "HMSG header length exceeds total length"))
+				}
+				let bodyRes = try ProbePayloadCrlf(buf, bodyOff, totalPayloadLen)
+				let .(raw, totalFrameLen) = match bodyRes {
+					.Some(pair) => pair
+					.None => return .Ok(.None)
+				}
+				let headers = match ParseHeaders(raw.Slice(0, hdrLen)) {
+					.Ok(h) => h
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+				}
+				let payload = raw.Slice(hdrLen, totalPayloadLen)
+				buf.Consume(totalFrameLen)
+				return .Ok(.Some(.HMsg(Message{
+					subject: subject
+					sid: sid
+					replyTo: replyTo
+					headers: .Some(headers)
+					payload: payload
+				})))
+			}
+			.Err(smart_socket.SocketError.New(.Protocol, "unknown NATS server operation: " + kw))
+		}
+		encode: (op, var out) => {
+			let wire = match EncodeServerOp(op) {
+				.Ok(s) => s
+				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			}
+			out.AppendSlice(wire.Bytes())
+			.Ok(.())
+		}
+	}
+}

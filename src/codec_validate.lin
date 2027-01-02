@@ -1,0 +1,212 @@
+//! NATS protocol limits, subject/token validators, integer formatting/parsing,
+//! and control-line tokenization helpers shared by encoders and decoders.
+
+import std.strings
+
+const MAX_PAYLOAD_BYTES: I64 = 67108864 // 64 MiB safety limit
+const MAX_CONTROL_LINE_BYTES: I64 = 4096
+const MAX_HEADER_BYTES: I64 = 65536
+const DEFAULT_READ_CHUNK: I64 = 4096
+
+@Inline
+@NoGC
+fun IsControlOrSpace(b: U8) -> Bool {
+	b <= 0x20 as U8 || b == 0x7F as U8
+}
+
+@NoGC
+fun IsValidTokenSlice(raw: Slice[U8], start: I64, end: I64) -> Bool {
+	if end <= start {
+		return false
+	}
+	var i = start
+	for i < end {
+		if IsControlOrSpace(raw[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsValidToken(s: String) -> Bool {
+	let raw = s.Bytes()
+	IsValidTokenSlice(raw, 0, raw.Len())
+}
+
+@NoGC
+fun IsValidSubjectSlice(raw: Slice[U8], start: I64, end: I64, allowWildcards: Bool) -> Bool {
+	if end <= start {
+		return false
+	}
+	var tokenLen: I64 = 0
+	var i = start
+	for i < end {
+		let b = raw[i]
+		if b == b'.' {
+			if tokenLen == 0 {
+				return false
+			}
+			tokenLen = 0
+			i += 1
+			continue
+		}
+		if IsControlOrSpace(b) {
+			return false
+		}
+		if b == b'*' || b == b'>' {
+			if !allowWildcards {
+				return false
+			}
+			if tokenLen != 0 {
+				return false
+			}
+			if i + 1 < end && raw[i + 1] != b'.' {
+				return false
+			}
+			if b == b'>' && i + 1 < end {
+				return false
+			}
+		}
+		tokenLen += 1
+		i += 1
+	}
+	tokenLen > 0
+}
+
+/// Validates a NATS subject (dot-separated non-empty tokens, no control/whitespace).
+/// Wildcards `*` and `>` (as whole tokens, `>` only last) are allowed only when `allowWildcards` is true.
+fun IsValidSubject(s: String, allowWildcards: Bool) -> Bool {
+	let raw = s.Bytes()
+	IsValidSubjectSlice(raw, 0, raw.Len(), allowWildcards)
+}
+
+@NoGC
+fun ParseStrictNonNegI64Slice(raw: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if end <= start {
+		return .None
+	}
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = raw[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun AppendI64Ascii(out: List[U8], v: I64) {
+	if v == 0 {
+		out.Push(b'0')
+		return
+	}
+	var tmp = Array[U8, 24].Zero()
+	var n: I64 = 0
+	var cur = v
+	for cur > 0 {
+		tmp[n] = (b'0' as I64 + cur % 10) as U8
+		n += 1
+		cur /= 10
+	}
+	var i = n - 1
+	for i >= 0 {
+		out.Push(tmp[i])
+		i -= 1
+	}
+}
+
+fun ValidateToken(name: String, value: String) -> Unit ! NatsError {
+	if !IsValidToken(value) {
+		return .Err(NatsError.InvalidArgument(name + " must be non-empty and contain no whitespace or control bytes"))
+	}
+	.Ok(.())
+}
+
+fun ValidateOptionalToken(name: String, value: String) -> Unit ! NatsError {
+	if value.Len() == 0 {
+		return .Ok(.())
+	}
+	ValidateToken(name, value)
+}
+
+fun ValidateSubject(name: String, value: String, allowWildcards: Bool) -> Unit ! NatsError {
+	if !IsValidSubject(value, allowWildcards) {
+		return .Err(NatsError.InvalidArgument(name + " is not a valid NATS subject"))
+	}
+	.Ok(.())
+}
+
+fun ValidateOptionalSubject(name: String, value: String) -> Unit ! NatsError {
+	if value.Len() == 0 {
+		return .Ok(.())
+	}
+	ValidateSubject(name, value, false)
+}
+
+fun ValidateQueueGroup(value: String) -> Unit ! NatsError {
+	if !IsValidToken(value) {
+		return .Err(NatsError.InvalidArgument("queueGroup must be non-empty and contain no whitespace or control bytes"))
+	}
+	.Ok(.())
+}
+
+fun ParseStrictNonNegI64(s: String) -> ?I64 {
+	let raw = s.Bytes()
+	ParseStrictNonNegI64Slice(raw, 0, raw.Len())
+}
+
+fun SplitFields(s: String) -> List[String] {
+	let out: List[String] = []
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		for i < n && (s.ByteAt(i) == b' ' || s.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let start = i
+		for i < n && s.ByteAt(i) != b' ' && s.ByteAt(i) != b'\t' {
+			i += 1
+		}
+		out.Push(s.Slice(start, i))
+	}
+	out
+}
+
+struct OpLine {
+	kw: String
+	rest: String
+}
+
+/// Splits a control line into uppercase keyword and trailing arguments.
+fun SplitOpAndRest(line: String) -> OpLine {
+	var i = 0
+	let n = line.Len()
+	for i < n && line.ByteAt(i) != b' ' && line.ByteAt(i) != b'\t' {
+		i += 1
+	}
+	let kw = line.Slice(0, i).ToAsciiUpper()
+	for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t') {
+		i += 1
+	}
+	let rest = if i < n { line.Slice(i, n) } else { "" }
+	OpLine{ kw: kw; rest: rest }
+}
+
+fun UnquoteErrMessage(raw: String) -> String {
+	let trimmed = raw.Trim()
+	if trimmed.Len() >= 2 && trimmed.ByteAt(0) == b'\'' && trimmed.ByteAt(trimmed.Len() - 1) == b'\'' {
+		return trimmed.Slice(1, trimmed.Len() - 1)
+	}
+	trimmed
+}

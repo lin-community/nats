@@ -1,0 +1,197 @@
+//! Target-gated (`BuildTarget.HAS_NET`) zero-copy `SharedBytes` NATS encoders,
+//! vectored write helpers, fan-out broadcast, and idle `PING\r\n` heartbeat plugins.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+
+/// Encodes a `PUB` command once into an immutable `smart_socket.SharedBytes` for zero-copy writes.
+pub fun EncodeNatsPubShared(subject: String, replyTo: String, payload: String) -> smart_socket.SharedBytes ! NatsError {
+	let est = 16 + subject.Len() + replyTo.Len() + payload.Len() + (if replyTo.Len() > 0 { 1 } else { 0 })
+	var buf = List[U8].WithCapacity(est)
+	try EncodePubInto(subject, replyTo, payload.Bytes(), buf)
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Encodes an `HPUB` command once into an immutable `smart_socket.SharedBytes`.
+pub fun EncodeNatsHPubShared(
+	subject: String,
+	replyTo: String,
+	headers: Headers,
+	payload: String,
+) -> smart_socket.SharedBytes ! NatsError {
+	var buf = List[U8].WithCapacity(64 + subject.Len() + replyTo.Len() + payload.Len())
+	try EncodeHPubInto(subject, replyTo, headers, payload.Bytes(), buf)
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Encodes a `MSG` (or `HMSG` when headers are present) once into `smart_socket.SharedBytes`
+/// for zero-copy fan-out broadcasting across multiple subscribers.
+pub fun EncodeNatsMsgShared(msg: Message) -> smart_socket.SharedBytes ! NatsError {
+	let wire = match msg.headers {
+		.Some(_) => try EncodeHMsg(msg)
+		.None => try EncodeMsg(msg)
+	}
+	.Ok(smart_socket.SharedBytes.FromString(wire))
+}
+
+/// Coalesces a batch of `ClientOp` frames into a single immutable `smart_socket.SharedBytes`.
+pub fun EncodeNatsBatchShared(ops: List[ClientOp]) -> smart_socket.SharedBytes ! NatsError {
+	var out = List[U8].WithCapacity(ops.Len() * 64)
+	var i: I64 = 0
+	for i < ops.Len() {
+		let wire = try EncodeClientOp(ops[i])
+		out.AppendSlice(wire.Bytes())
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var out))
+}
+
+/// Returns an immutable `PING\r\n` `smart_socket.SharedBytes` payload.
+pub fun EncodeNatsPingShared() -> smart_socket.SharedBytes {
+	smart_socket.SharedBytes.FromString("PING\r\n")
+}
+
+/// Sends a `PUB` command via zero-copy 3-segment vectored I/O
+/// (`[PUB <subject> [reply] <len>\r\n, payload, \r\n]`) without copying `payload`.
+pub fun WriteNatsPubVectored(
+	session: smart_socket.Session,
+	subject: String,
+	replyTo: String,
+	var payload: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let sb = StringBuilder.WithCapacity(24 + subject.Len() + replyTo.Len())
+	sb.Append("PUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(payload.Len())
+	sb.Append("\r\n")
+	let hdrStr = sb.Build()
+	let hdr = List[U8].WithCapacity(hdrStr.Len())
+	hdr.AppendSlice(hdrStr.Bytes())
+	let tail: List[U8] = [b'\r', b'\n']
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payload.Len() > 0 {
+		segs.Push(.Owned(payload))
+	}
+	segs.Push(.Owned(tail))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Sends an `HPUB` command via zero-copy 3-segment vectored I/O
+/// (`[HPUB ... \r\n<headers>, payload, \r\n]`) without copying `payload`.
+pub fun WriteNatsHPubVectored(
+	session: smart_socket.Session,
+	subject: String,
+	replyTo: String,
+	headers: Headers,
+	var payload: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let hdrWire = try FormatHeaders(headers)
+	let totalLen = hdrWire.Len() + payload.Len()
+	let sb = StringBuilder.WithCapacity(32 + subject.Len() + replyTo.Len() + hdrWire.Len())
+	sb.Append("HPUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(hdrWire.Len())
+	sb.AppendByte(b' ')
+	sb.AppendI64(totalLen)
+	sb.Append("\r\n")
+	sb.Append(hdrWire)
+	let hdrStr = sb.Build()
+	let hdr = List[U8].WithCapacity(hdrStr.Len())
+	hdr.AppendSlice(hdrStr.Bytes())
+	let tail: List[U8] = [b'\r', b'\n']
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payload.Len() > 0 {
+		segs.Push(.Owned(payload))
+	}
+	segs.Push(.Owned(tail))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Enqueues a pre-encoded `SharedBytes` NATS wire payload onto `session` with zero copies.
+pub fun WriteNatsShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! NatsError {
+	match session.WriteShared(shared) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Broadcasts a single immutable `SharedBytes` NATS frame across all `sessions` with zero copies.
+pub fun BroadcastNatsShared(sessions: List[smart_socket.Session], shared: smart_socket.SharedBytes) -> I64 {
+	var delivered: I64 = 0
+	var i: I64 = 0
+	for i < sessions.Len() {
+		match sessions[i].WriteShared(shared) {
+			.Ok(_) => {
+				delivered += 1
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	delivered
+}
+
+/// Creates a client-side `smart_socket.HeartPlugin[ServerOp]` emitting `PING\r\n` (`SharedBytes`)
+/// on `ReadIdle` and optionally filtering `.Pong` responses.
+pub fun NatsHeartbeatPlugin(intervalMs: I64, timeoutMs: I64, filterPong: Bool) -> smart_socket.HeartPlugin[ServerOp] {
+	let ping = EncodeNatsPingShared()
+	let base = smart_socket.HeartPlugin[ServerOp].New(intervalMs, timeoutMs) { sess =>
+		_ = sess.WriteShared(ping)
+	}
+	if filterPong {
+		base.WithResponseFilter { op =>
+			match op {
+				.Pong => true
+				_ => false
+			}
+		}
+	} else {
+		base
+	}
+}
+
+/// Creates a server-side `smart_socket.HeartPlugin[ClientOp]` emitting `PING\r\n` (`SharedBytes`)
+/// on `ReadIdle` and optionally filtering client `.Pong` responses.
+pub fun NatsServerHeartbeatPlugin(
+	intervalMs: I64,
+	timeoutMs: I64,
+	filterPong: Bool,
+) -> smart_socket.HeartPlugin[ClientOp] {
+	let ping = EncodeNatsPingShared()
+	let base = smart_socket.HeartPlugin[ClientOp].New(intervalMs, timeoutMs) { sess =>
+		_ = sess.WriteShared(ping)
+	}
+	if filterPong {
+		base.WithResponseFilter { op =>
+			match op {
+				.Pong => true
+				_ => false
+			}
+		}
+	} else {
+		base
+	}
+}

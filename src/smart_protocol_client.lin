@@ -1,0 +1,194 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` client-to-server `NatsClientProtocol`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.strings
+
+/// Returns a `smart_socket.Protocol[ClientOp]` decoding client-to-server NATS frames directly
+/// from `smart_socket.ReadBuffer` using SIMD `\r\n` scanning and zero-copy payload probing.
+pub fun NatsClientProtocol(maxPayloadBytes: I64) -> smart_socket.Protocol[ClientOp] {
+	let payloadLimit = EffectiveNatsPayloadLimit(maxPayloadBytes)
+	let lineLimit = EffectiveNatsLineLimit(MAX_CONTROL_LINE_BYTES)
+	smart_socket.Protocol[ClientOp]{
+		decode: (var buf) => {
+			let probed = try ProbeControlLine(buf, lineLimit)
+			let .(line, bodyOff) = match probed {
+				.Some(pair) => pair
+				.None => return .Ok(.None)
+			}
+			if line.Len() == 0 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "empty NATS client control line"))
+			}
+			let parsed = SplitOpAndRest(line)
+			let kw = parsed.kw
+			let rest = parsed.rest
+			if kw == "PING" {
+				if rest.Trim().Len() > 0 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "unexpected arguments after PING"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Ping))
+			}
+			if kw == "PONG" {
+				if rest.Trim().Len() > 0 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "unexpected arguments after PONG"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Pong))
+			}
+			if kw == "CONNECT" {
+				let opts = match ConnectOptions.ParseJson(rest) {
+					.Ok(o) => o
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Connect(opts)))
+			}
+			if kw == "SUB" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 2 && fields.Len() != 3 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "SUB expects 2 or 3 arguments"))
+				}
+				let subject = fields[0]
+				let queueGroup = if fields.Len() == 3 { fields[1] } else { "" }
+				let sid = if fields.Len() == 3 {
+					fields[2]
+				} else {
+					fields[1]
+				}
+				if !IsValidSubject(subject, true) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB subject"))
+				}
+				if queueGroup.Len() > 0 && !IsValidToken(queueGroup) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB queue group"))
+				}
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid SUB sid"))
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Sub{ subject: subject; queueGroup: queueGroup; sid: sid }))
+			}
+			if kw == "UNSUB" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 1 && fields.Len() != 2 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "UNSUB expects 1 or 2 arguments"))
+				}
+				let sid = fields[0]
+				if !IsValidToken(sid) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid UNSUB sid"))
+				}
+				let maxMsgs: ?I64 = if fields.Len() == 2 {
+					match ParseStrictNonNegI64(fields[1]) {
+						.Some(n) => .Some(n)
+						.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid UNSUB max_msgs"))
+					}
+				} else {
+					.None
+				}
+				buf.Consume(bodyOff)
+				return .Ok(.Some(.Unsub{ sid: sid; maxMsgs: maxMsgs }))
+			}
+			if kw == "PUB" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 2 && fields.Len() != 3 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "PUB expects 2 or 3 arguments"))
+				}
+				let subject = fields[0]
+				let replyTo = if fields.Len() == 3 { fields[1] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid PUB subject"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid PUB reply-to subject"))
+				}
+				let lenStr = if fields.Len() == 3 {
+					fields[2]
+				} else {
+					fields[1]
+				}
+				let payloadLen = match ParseStrictNonNegI64(lenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid PUB payload length"))
+				}
+				if payloadLen > payloadLimit {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "PUB payload length exceeds limit"))
+				}
+				let bodyRes = try ProbePayloadCrlf(buf, bodyOff, payloadLen)
+				let .(payload, totalLen) = match bodyRes {
+					.Some(pair) => pair
+					.None => return .Ok(.None)
+				}
+				buf.Consume(totalLen)
+				return .Ok(.Some(.Pub{ subject: subject; replyTo: replyTo; payload: payload }))
+			}
+			if kw == "HPUB" {
+				let fields = SplitFields(rest)
+				if fields.Len() != 3 && fields.Len() != 4 {
+					return .Err(smart_socket.SocketError.New(.Protocol, "HPUB expects 3 or 4 arguments"))
+				}
+				let subject = fields[0]
+				let replyTo = if fields.Len() == 4 { fields[1] } else { "" }
+				if !IsValidSubject(subject, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB subject"))
+				}
+				if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB reply-to subject"))
+				}
+				let hdrLenStr = if fields.Len() == 4 {
+					fields[2]
+				} else {
+					fields[1]
+				}
+				let totalLenStr = if fields.Len() == 4 {
+					fields[3]
+				} else {
+					fields[2]
+				}
+				let hdrLen = match ParseStrictNonNegI64(hdrLenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB header length"))
+				}
+				let totalPayloadLen = match ParseStrictNonNegI64(totalLenStr) {
+					.Some(n) => n
+					.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid HPUB total length"))
+				}
+				if totalPayloadLen > payloadLimit {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "HPUB total length exceeds limit"))
+				}
+				if hdrLen > MAX_HEADER_BYTES {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "HPUB header length exceeds limit"))
+				}
+				if hdrLen > totalPayloadLen {
+					return .Err(smart_socket.SocketError.New(.Protocol, "HPUB header length exceeds total length"))
+				}
+				let bodyRes = try ProbePayloadCrlf(buf, bodyOff, totalPayloadLen)
+				let .(raw, totalFrameLen) = match bodyRes {
+					.Some(pair) => pair
+					.None => return .Ok(.None)
+				}
+				let headers = match ParseHeaders(raw.Slice(0, hdrLen)) {
+					.Ok(h) => h
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+				}
+				let payload = raw.Slice(hdrLen, totalPayloadLen)
+				buf.Consume(totalFrameLen)
+				return .Ok(.Some(.HPub{
+					subject: subject
+					replyTo: replyTo
+					headers: headers
+					payload: payload
+				}))
+			}
+			.Err(smart_socket.SocketError.New(.Protocol, "unknown NATS client operation: " + kw))
+		}
+		encode: (op, var out) => {
+			let wire = match EncodeClientOp(op) {
+				.Ok(s) => s
+				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			}
+			out.AppendSlice(wire.Bytes())
+			.Ok(.())
+		}
+	}
+}

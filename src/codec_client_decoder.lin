@@ -1,0 +1,262 @@
+//! Streaming client-to-server NATS protocol decoder (`ClientDecoder`) and one-shot
+//! `ClientOp` convenience decoders.
+
+import std.strings
+
+// --- Client-to-Server Streaming Decoder ---
+
+/// Streaming buffered decoder for client-to-server NATS protocol frames (`ClientOp`).
+///
+/// Useful for protocol inspection, testing, and building in-process mock NATS servers.
+pub struct ClientDecoder {
+	fb: FrameBuffer
+}
+
+def ClientDecoder {
+	/// Creates a new empty `ClientDecoder`.
+	pub fun New() -> ClientDecoder {
+		ClientDecoder{ fb: FrameBuffer.New() }
+	}
+
+	/// Returns the number of unread bytes currently buffered.
+	pub fun Buffered(self) -> I64 {
+		self.fb.Buffered()
+	}
+
+	/// Discards all buffered bytes and resets the read cursor.
+	pub fun Clear(var self) {
+		self.fb.Clear()
+	}
+
+	/// Appends raw bytes from `data` into the decoder buffer.
+	pub fun Feed(var self, data: Slice[U8]) {
+		self.fb.Feed(data)
+	}
+
+	/// Appends all bytes of `s` into the decoder buffer.
+	pub fun FeedString(var self, s: String) {
+		self.fb.FeedString(s)
+	}
+
+	/// Appends all bytes from `data` into the decoder buffer.
+	pub fun FeedBytes(var self, data: List[U8]) {
+		self.fb.FeedBytes(data)
+	}
+
+	/// Attempts to decode the next complete `ClientOp` frame from the buffer.
+	pub fun DecodeNext(var self) -> ?ClientOp ! NatsError {
+		if self.fb.Buffered() == 0 {
+			return .Ok(.None)
+		}
+		let startPos = self.fb.pos
+		match self.ParseClientOp() {
+			.Ok(opt) => match opt {
+				.Some(op) => {
+					self.fb.MaybeCompact()
+					.Ok(.Some(op))
+				}
+				.None => {
+					self.fb.pos = startPos
+					.Ok(.None)
+				}
+			}
+			.Err(e) => {
+				self.fb.pos = startPos
+				.Err(e)
+			}
+		}
+	}
+
+	fun ParseClientOp(var self) -> ?ClientOp ! NatsError {
+		let line = match try self.fb.ReadLine() {
+			.Some(l) => l
+			.None => return .Ok(.None)
+		}
+		if line.Len() == 0 {
+			return .Err(NatsError.Protocol("empty NATS client control line"))
+		}
+		let parsed = SplitOpAndRest(line)
+		let kw = parsed.kw
+		let rest = parsed.rest
+
+		if kw == "PING" {
+			if rest.Trim().Len() > 0 {
+				return .Err(NatsError.Protocol("unexpected arguments after PING"))
+			}
+			return .Ok(.Some(ClientOp.Ping))
+		}
+		if kw == "PONG" {
+			if rest.Trim().Len() > 0 {
+				return .Err(NatsError.Protocol("unexpected arguments after PONG"))
+			}
+			return .Ok(.Some(ClientOp.Pong))
+		}
+		if kw == "CONNECT" {
+			let opts = try ConnectOptions.ParseJson(rest)
+			return .Ok(.Some(ClientOp.Connect(opts)))
+		}
+		if kw == "SUB" {
+			let fields = SplitFields(rest)
+			if fields.Len() != 2 && fields.Len() != 3 {
+				return .Err(NatsError.Protocol("SUB expects 2 or 3 arguments, got " + fields.Len().ToString()))
+			}
+			let subject = fields[0]
+			let queueGroup = if fields.Len() == 3 { fields[1] } else { "" }
+			let sid = if fields.Len() == 3 {
+				fields[2]
+			} else {
+				fields[1]
+			}
+			if !IsValidSubject(subject, true) {
+				return .Err(NatsError.Protocol("invalid SUB subject: " + subject))
+			}
+			if queueGroup.Len() > 0 && !IsValidToken(queueGroup) {
+				return .Err(NatsError.Protocol("invalid SUB queue group: " + queueGroup))
+			}
+			if !IsValidToken(sid) {
+				return .Err(NatsError.Protocol("invalid SUB sid: " + sid))
+			}
+			return .Ok(.Some(ClientOp.Sub{ subject: subject; queueGroup: queueGroup; sid: sid }))
+		}
+		if kw == "UNSUB" {
+			let fields = SplitFields(rest)
+			if fields.Len() != 1 && fields.Len() != 2 {
+				return .Err(NatsError.Protocol("UNSUB expects 1 or 2 arguments, got " + fields.Len().ToString()))
+			}
+			let sid = fields[0]
+			if !IsValidToken(sid) {
+				return .Err(NatsError.Protocol("invalid UNSUB sid: " + sid))
+			}
+			let maxMsgs: ?I64 = if fields.Len() == 2 {
+				match ParseStrictNonNegI64(fields[1]) {
+					.Some(n) => .Some(n)
+					.None => return .Err(NatsError.Protocol("invalid UNSUB max_msgs: " + fields[1]))
+				}
+			} else {
+				.None
+			}
+			return .Ok(.Some(ClientOp.Unsub{ sid: sid; maxMsgs: maxMsgs }))
+		}
+		if kw == "PUB" {
+			return self.ParsePub(rest)
+		}
+		if kw == "HPUB" {
+			return self.ParseHPub(rest)
+		}
+
+		.Err(NatsError.Protocol("unknown NATS client operation: " + kw))
+	}
+
+	fun ParsePub(var self, rest: String) -> ?ClientOp ! NatsError {
+		let fields = SplitFields(rest)
+		if fields.Len() != 2 && fields.Len() != 3 {
+			return .Err(NatsError.Protocol("PUB expects 2 or 3 arguments, got " + fields.Len().ToString()))
+		}
+		let subject = fields[0]
+		let replyTo = if fields.Len() == 3 { fields[1] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid PUB subject: " + subject))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid PUB reply-to subject: " + replyTo))
+		}
+		let lenStr = if fields.Len() == 3 {
+			fields[2]
+		} else {
+			fields[1]
+		}
+		let payloadLen = match ParseStrictNonNegI64(lenStr) {
+			.Some(n) => n
+			.None => return .Err(NatsError.Protocol("invalid PUB payload length: " + lenStr))
+		}
+		if payloadLen > MAX_PAYLOAD_BYTES {
+			return .Err(NatsError.Protocol("PUB payload length exceeds limit: " + lenStr))
+		}
+		let payload = match try self.fb.ReadExactCrlf(payloadLen) {
+			.Some(data) => data
+			.None => return .Ok(.None)
+		}
+		.Ok(.Some(ClientOp.Pub{ subject: subject; replyTo: replyTo; payload: payload }))
+	}
+
+	fun ParseHPub(var self, rest: String) -> ?ClientOp ! NatsError {
+		let fields = SplitFields(rest)
+		if fields.Len() != 3 && fields.Len() != 4 {
+			return .Err(NatsError.Protocol("HPUB expects 3 or 4 arguments, got " + fields.Len().ToString()))
+		}
+		let subject = fields[0]
+		let replyTo = if fields.Len() == 4 { fields[1] } else { "" }
+		if !IsValidSubject(subject, false) {
+			return .Err(NatsError.Protocol("invalid HPUB subject: " + subject))
+		}
+		if replyTo.Len() > 0 && !IsValidSubject(replyTo, false) {
+			return .Err(NatsError.Protocol("invalid HPUB reply-to subject: " + replyTo))
+		}
+		let hdrLenStr = if fields.Len() == 4 {
+			fields[2]
+		} else {
+			fields[1]
+		}
+		let totalLenStr = if fields.Len() == 4 {
+			fields[3]
+		} else {
+			fields[2]
+		}
+		let hdrLen = match ParseStrictNonNegI64(hdrLenStr) {
+			.Some(n) => n
+			.None => return .Err(NatsError.Protocol("invalid HPUB header length: " + hdrLenStr))
+		}
+		let totalLen = match ParseStrictNonNegI64(totalLenStr) {
+			.Some(n) => n
+			.None => return .Err(NatsError.Protocol("invalid HPUB total length: " + totalLenStr))
+		}
+		if totalLen > MAX_PAYLOAD_BYTES {
+			return .Err(NatsError.Protocol("HPUB total length exceeds limit: " + totalLenStr))
+		}
+		if hdrLen > MAX_HEADER_BYTES {
+			return .Err(NatsError.Protocol("HPUB header length exceeds limit: " + hdrLenStr))
+		}
+		if hdrLen > totalLen {
+			return .Err(NatsError.Protocol("HPUB header length exceeds total length"))
+		}
+		let raw = match try self.fb.ReadExactCrlf(totalLen) {
+			.Some(data) => data
+			.None => return .Ok(.None)
+		}
+		let hdrRaw = raw.Slice(0, hdrLen)
+		let payload = raw.Slice(hdrLen, totalLen)
+		let headers = try ParseHeaders(hdrRaw)
+		.Ok(.Some(ClientOp.HPub{
+			subject: subject
+			replyTo: replyTo
+			headers: headers
+			payload: payload
+		}))
+	}
+}
+
+// --- One-Shot Convenience Decoders ---
+
+/// Decodes a single complete `ClientOp` from `raw`.
+pub fun DecodeClientOp(raw: String) -> ClientOp ! NatsError {
+	var dec = ClientDecoder.New()
+	dec.FeedString(raw)
+	match try dec.DecodeNext() {
+		.Some(op) => .Ok(op)
+		.None => .Err(NatsError.Incomplete("incomplete NATS client frame"))
+	}
+}
+
+/// Decodes all complete `ClientOp` frames from `raw`.
+pub fun DecodeAllClientOps(raw: String) -> List[ClientOp] ! NatsError {
+	var dec = ClientDecoder.New()
+	dec.FeedString(raw)
+	let out: List[ClientOp] = []
+	for dec.Buffered() > 0 {
+		match try dec.DecodeNext() {
+			.Some(op) => out.Push(op)
+			.None => return .Err(NatsError.Incomplete("trailing incomplete NATS client frame"))
+		}
+	}
+	.Ok(out)
+}

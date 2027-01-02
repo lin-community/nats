@@ -1,0 +1,103 @@
+//! NATS client connection options, subscription handle, and per-client inbox prefix generator.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import std.rand
+import std.time
+
+/// Connection configuration options for `Client.ConnectWithOptions`.
+pub struct Options {
+	pub host: String
+	pub port: I64
+	pub connect: ConnectOptions
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	pub inboxPrefix: String
+	pub tlsEnabled: Bool = false
+	pub tlsServerName: String = ""
+	pub tlsRootCaPem: String = ""
+}
+
+def Options {
+	/// Returns default NATS connection options (`127.0.0.1:4222`, headers enabled, no timeouts).
+	/// An empty `inboxPrefix` lets each `Client` instance generate a random per-client inbox prefix.
+	pub fun Default() -> Options {
+		Options{
+			host: "127.0.0.1"
+			port: 4222
+			connect: ConnectOptions.Default()
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			inboxPrefix: ""
+			tlsEnabled: false
+			tlsServerName: ""
+			tlsRootCaPem: ""
+		}
+	}
+}
+
+const INBOX_PREFIX_HEAD: String = "_INBOX."
+const INBOX_RANDOM_BYTES: I64 = 12
+
+// SAFETY: Static-lifetime, naturally aligned `atomic.I64` initialized to 0 before any call;
+// never read or written non-atomically anywhere in the package, so concurrent access is data-race free.
+unsafe var gFallbackInboxSeq: atomic.I64 = atomic.I64.New(0)
+
+fun BytesToHexLower(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bytes.Len() {
+		let b = bytes[i] as I64
+		sb.AppendByte(hex.ByteAt((b >> 4) & 15))
+		sb.AppendByte(hex.ByteAt(b & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FallbackInboxBytes() -> List[U8] {
+	// SAFETY: Single atomic fetch-add on static-lifetime `gFallbackInboxSeq`;
+	// properly aligned and exclusively accessed via atomic RMW across goroutines.
+	let seq = unsafe { gFallbackInboxSeq.FetchAdd(1) } as U64
+	let wall = time.SystemTime.Now().UnixNanos() as U64
+	let mono = time.NowNanos() as U64
+	let seed = wall ^ (mono << (1 as U64)) ^ seq * 0x9E3779B97F4A7C15 as U64
+	var rng = rand.Rng.FromSeed(seed)
+	let hi = rng.NextU64()
+	let lo = rng.NextU64()
+	let out: List[U8] = []
+	var i = 0
+	for i < 8 {
+		out.Push(((hi >> ((i * 8) as U64)) & (255 as U64)) as U8)
+		i += 1
+	}
+	i = 0
+	for i < 4 {
+		out.Push(((lo >> ((i * 8) as U64)) & (255 as U64)) as U8)
+		i += 1
+	}
+	out
+}
+
+fun GenerateInboxPrefix() -> String {
+	let bytes = match rand.Bytes(INBOX_RANDOM_BYTES) {
+		.Ok(raw) => {
+			if raw.Len() == INBOX_RANDOM_BYTES {
+				raw
+			} else {
+				FallbackInboxBytes()
+			}
+		}
+		.Err(_) => FallbackInboxBytes()
+	}
+	INBOX_PREFIX_HEAD + BytesToHexLower(bytes) + "."
+}
+
+/// Handle describing an active NATS subscription created via `Subscribe` or `QueueSubscribe`.
+pub struct Subscription {
+	pub sid: String
+	pub subject: String
+	pub queueGroup: String
+}

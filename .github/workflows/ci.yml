@@ -51,11 +51,29 @@ jobs:
       - name: Format check
         run: lin fmt --check .
 
+      - name: Check non-test source file line limit (<= 600L)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          while IFS= read -r f; do
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "::error file=$f::Non-test source file exceeds 600 lines ($lines lines)"
+              fail=1
+            fi
+          done < <(find src -type f -name '*.lin' ! -name '*_test.lin' | sort)
+          exit "$fail"
+
       - name: Static check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'

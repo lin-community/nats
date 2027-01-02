@@ -1,0 +1,370 @@
+//! NATS text protocol wire encoders for client-to-server and server-to-client frames,
+//! including zero-allocation `*Into` encoders.
+
+// --- Client-to-Server Encoders ---
+
+/// Encodes `CONNECT <json>\r\n`.
+pub fun EncodeConnect(opts: ConnectOptions) -> String {
+	"CONNECT " + opts.ToJson() + "\r\n"
+}
+
+/// Appends `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n` directly into reusable `out`.
+/// Performs zero heap allocations when `out` has sufficient capacity.
+pub fun EncodePubInto(subject: String, replyTo: String, payload: Slice[U8], out: List[U8]) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let plen = payload.Len()
+	if plen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
+	}
+	let est = 16 + subject.Len() + replyTo.Len() + plen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("PUB ".Bytes())
+	out.AppendSlice(subject.Bytes())
+	out.Push(b' ')
+	if replyTo.Len() > 0 {
+		out.AppendSlice(replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, plen)
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if plen > 0 {
+		out.AppendSlice(payload)
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Appends `HPUB <subject> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`
+/// directly into reusable `out` without allocating an intermediate header string.
+pub fun EncodeHPubInto(
+	subject: String,
+	replyTo: String,
+	headers: Headers,
+	payload: Slice[U8],
+	out: List[U8],
+) -> Unit ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	// Pre-compute exact formatted header byte length (with full smuggling/control-byte validation)
+	// so `HPUB` control line + headers + payload are written in one pass directly into `out`.
+	if HasControlByte(headers.status) || HasControlByte(headers.description) {
+		return .Err(NatsError.InvalidArgument("header status/description must not contain CR, LF, NUL, or control bytes"))
+	}
+	var hdrLen: I64 = HEADER_VERSION_PREFIX.Len() + 2
+	if headers.status.Len() > 0 {
+		hdrLen += 1 + headers.status.Len()
+		if headers.description.Len() > 0 {
+			hdrLen += 1 + headers.description.Len()
+		}
+	}
+	var i: I64 = 0
+	for i < headers.entries.Len() {
+		let entry = headers.entries[i]
+		if entry.key.Len() == 0 {
+			return .Err(NatsError.InvalidArgument("header key must not be empty"))
+		}
+		let kraw = entry.key.Bytes()
+		var k: I64 = 0
+		for k < kraw.Len() {
+			let kb = kraw[k]
+			if kb < 0x20u8 || kb == 0x7Fu8 {
+				return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+			}
+			if kb == b':' || kb == b' ' || kb == b'\t' {
+				return .Err(NatsError.InvalidArgument("header key must not contain ':' or whitespace"))
+			}
+			k += 1
+		}
+		if HasControlByte(entry.value) {
+			return .Err(NatsError.InvalidArgument("header key/value must not contain CR, LF, NUL, or control bytes"))
+		}
+		hdrLen += entry.key.Len() + 2 + entry.value.Len() + 2
+		i += 1
+	}
+	hdrLen += 2 // trailing blank CRLF
+
+	if hdrLen > MAX_HEADER_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB header length exceeds maximum allowed size"))
+	}
+	let plen = payload.Len()
+	let totalLen = hdrLen + plen
+	if totalLen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB total length exceeds maximum allowed size"))
+	}
+	let est = 32 + subject.Len() + replyTo.Len() + totalLen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("HPUB ".Bytes())
+	out.AppendSlice(subject.Bytes())
+	out.Push(b' ')
+	if replyTo.Len() > 0 {
+		out.AppendSlice(replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, hdrLen)
+	out.Push(b' ')
+	AppendI64Ascii(out, totalLen)
+	out.Push(b'\r')
+	out.Push(b'\n')
+	out.AppendSlice(HEADER_VERSION_PREFIX.Bytes())
+	if headers.status.Len() > 0 {
+		out.Push(b' ')
+		out.AppendSlice(headers.status.Bytes())
+		if headers.description.Len() > 0 {
+			out.Push(b' ')
+			out.AppendSlice(headers.description.Bytes())
+		}
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	i = 0
+	for i < headers.entries.Len() {
+		let entry = headers.entries[i]
+		out.AppendSlice(entry.key.Bytes())
+		out.Push(b':')
+		out.Push(b' ')
+		out.AppendSlice(entry.value.Bytes())
+		out.Push(b'\r')
+		out.Push(b'\n')
+		i += 1
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if plen > 0 {
+		out.AppendSlice(payload)
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Appends `MSG <subject> <sid> [reply-to] <#bytes>\r\n<payload>\r\n` directly into reusable `out`.
+pub fun EncodeMsgInto(msg: Message, out: List[U8]) -> Unit ! NatsError {
+	try ValidateSubject("subject", msg.subject, false)
+	try ValidateToken("sid", msg.sid)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
+	let est = 24 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + msg.payload.Len()
+	if out.Cap() - out.Len() < est {
+		out.Reserve(est)
+	}
+	out.AppendSlice("MSG ".Bytes())
+	out.AppendSlice(msg.subject.Bytes())
+	out.Push(b' ')
+	out.AppendSlice(msg.sid.Bytes())
+	out.Push(b' ')
+	if msg.replyTo.Len() > 0 {
+		out.AppendSlice(msg.replyTo.Bytes())
+		out.Push(b' ')
+	}
+	AppendI64Ascii(out, msg.payload.Len())
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if msg.payload.Len() > 0 {
+		out.AppendSlice(msg.payload.Bytes())
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+	.Ok(.())
+}
+
+/// Encodes `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n`.
+pub fun EncodePub(subject: String, replyTo: String, payload: String) -> String ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	if payload.Len() > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("PUB payload length exceeds maximum allowed size"))
+	}
+	let est = 16 + subject.Len() + replyTo.Len() + payload.Len() + (if replyTo.Len() > 0 { 1 } else { 0 })
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append("PUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(payload.Len())
+	sb.Append("\r\n")
+	sb.Append(payload)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `HPUB <subject> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`.
+pub fun EncodeHPub(subject: String, replyTo: String, headers: Headers, payload: String) -> String ! NatsError {
+	try ValidateSubject("subject", subject, false)
+	try ValidateOptionalSubject("replyTo", replyTo)
+	let hdrWire = try FormatHeaders(headers)
+	if hdrWire.Len() > MAX_HEADER_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB header length exceeds maximum allowed size"))
+	}
+	let totalLen = hdrWire.Len() + payload.Len()
+	if totalLen > MAX_PAYLOAD_BYTES {
+		return .Err(NatsError.InvalidArgument("HPUB total length exceeds maximum allowed size"))
+	}
+	let est = 32 + subject.Len() + replyTo.Len() + totalLen + (if replyTo.Len() > 0 { 1 } else { 0 })
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append("HPUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if replyTo.Len() > 0 {
+		sb.Append(replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(hdrWire.Len())
+	sb.AppendByte(b' ')
+	sb.AppendI64(totalLen)
+	sb.Append("\r\n")
+	sb.Append(hdrWire)
+	sb.Append(payload)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `SUB <subject> [queue group] <sid>\r\n`.
+pub fun EncodeSub(subject: String, queueGroup: String, sid: String) -> String ! NatsError {
+	try ValidateSubject("subject", subject, true)
+	if queueGroup.Len() > 0 {
+		try ValidateQueueGroup(queueGroup)
+	}
+	try ValidateToken("sid", sid)
+	let sb = StringBuilder.New()
+	sb.Append("SUB ")
+	sb.Append(subject)
+	sb.AppendByte(b' ')
+	if queueGroup.Len() > 0 {
+		sb.Append(queueGroup)
+		sb.AppendByte(b' ')
+	}
+	sb.Append(sid)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `UNSUB <sid> [max_msgs]\r\n`.
+pub fun EncodeUnsub(sid: String, maxMsgs: ?I64) -> String ! NatsError {
+	try ValidateToken("sid", sid)
+	let sb = StringBuilder.New()
+	sb.Append("UNSUB ")
+	sb.Append(sid)
+	if let .Some(n) = maxMsgs {
+		if n < 0 {
+			return .Err(NatsError.InvalidArgument("UNSUB max_msgs must be non-negative"))
+		}
+		sb.AppendByte(b' ')
+		sb.AppendI64(n)
+	}
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `PING\r\n`.
+pub fun EncodePing() -> String {
+	"PING\r\n"
+}
+
+/// Encodes `PONG\r\n`.
+pub fun EncodePong() -> String {
+	"PONG\r\n"
+}
+
+/// Encodes any `ClientOp` into NATS wire format.
+pub fun EncodeClientOp(op: ClientOp) -> String ! NatsError {
+	match op {
+		.Connect(opts) => .Ok(EncodeConnect(opts))
+		.Pub{ subject: subj; replyTo: reply; payload: body } => EncodePub(subj, reply, body)
+		.HPub{ subject: subj; replyTo: reply; headers: hdrs; payload: body } => EncodeHPub(subj, reply, hdrs, body)
+		.Sub{ subject: subj; queueGroup: qg; sid } => EncodeSub(subj, qg, sid)
+		.Unsub{ sid; maxMsgs: max } => EncodeUnsub(sid, max)
+		.Ping => .Ok(EncodePing())
+		.Pong => .Ok(EncodePong())
+	}
+}
+
+// --- Server-to-Client Encoders ---
+
+/// Encodes `INFO <json>\r\n`.
+pub fun EncodeInfo(jsonPayload: String) -> String {
+	"INFO " + jsonPayload + "\r\n"
+}
+
+/// Encodes `MSG <subject> <sid> [reply-to] <#bytes>\r\n<payload>\r\n`.
+pub fun EncodeMsg(msg: Message) -> String ! NatsError {
+	try ValidateSubject("subject", msg.subject, false)
+	try ValidateToken("sid", msg.sid)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
+	let est = 20 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + msg.payload.Len()
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append("MSG ")
+	sb.Append(msg.subject)
+	sb.AppendByte(b' ')
+	sb.Append(msg.sid)
+	sb.AppendByte(b' ')
+	if msg.replyTo.Len() > 0 {
+		sb.Append(msg.replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(msg.payload.Len())
+	sb.Append("\r\n")
+	sb.Append(msg.payload)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `HMSG <subject> <sid> [reply-to] <#header-bytes> <#total-bytes>\r\n<headers><payload>\r\n`.
+pub fun EncodeHMsg(msg: Message) -> String ! NatsError {
+	try ValidateSubject("subject", msg.subject, false)
+	try ValidateToken("sid", msg.sid)
+	try ValidateOptionalSubject("replyTo", msg.replyTo)
+	let hdrs = msg.headers ?? Headers.New()
+	let hdrWire = try FormatHeaders(hdrs)
+	let totalLen = hdrWire.Len() + msg.payload.Len()
+	let est = 36 + msg.subject.Len() + msg.sid.Len() + msg.replyTo.Len() + totalLen
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append("HMSG ")
+	sb.Append(msg.subject)
+	sb.AppendByte(b' ')
+	sb.Append(msg.sid)
+	sb.AppendByte(b' ')
+	if msg.replyTo.Len() > 0 {
+		sb.Append(msg.replyTo)
+		sb.AppendByte(b' ')
+	}
+	sb.AppendI64(hdrWire.Len())
+	sb.AppendByte(b' ')
+	sb.AppendI64(totalLen)
+	sb.Append("\r\n")
+	sb.Append(hdrWire)
+	sb.Append(msg.payload)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Encodes `+OK\r\n`.
+pub fun EncodeOk() -> String {
+	"+OK\r\n"
+}
+
+/// Encodes `-ERR '<message>'\r\n`.
+pub fun EncodeErr(message: String) -> String {
+	"-ERR '" + message + "'\r\n"
+}
+
+/// Encodes any `ServerOp` into NATS wire format.
+pub fun EncodeServerOp(op: ServerOp) -> String ! NatsError {
+	match op {
+		.Info(info) => .Ok(EncodeInfo(info.rawJson))
+		.Msg(m) => EncodeMsg(m)
+		.HMsg(m) => EncodeHMsg(m)
+		.Ping => .Ok(EncodePing())
+		.Pong => .Ok(EncodePong())
+		.Ok => .Ok(EncodeOk())
+		.Err(msg) => .Ok(EncodeErr(msg))
+	}
+}

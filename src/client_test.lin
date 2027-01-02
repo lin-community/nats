@@ -1144,8 +1144,6 @@ fun TestTlsRequiredRejectedWithoutDowngrade(t: ^testing.Test) {
 	}
 	let port = listener.Port() as I64
 	let serverTask = spawn {
-		// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-057 (explicit return true inside spawn loses result)
-		var ok = false
 		if let .Ok(conn) = listener.Accept() {
 			let t = Transport.Plain(conn)
 			let info = EncodeInfo(MockInfoLine("", true))
@@ -1156,13 +1154,14 @@ fun TestTlsRequiredRejectedWithoutDowngrade(t: ^testing.Test) {
 						.Ok(n) => n
 						.Err(_) => -1
 					}
-					ok = got <= 0 && buf.Len() == 0
+					t.Close()
+					return got <= 0 && buf.Len() == 0
 				}
 				.Err(_) => {}
 			}
 			t.Close()
 		}
-		ok
+		false
 	}
 	var opts = Options.Default()
 	opts.host = "127.0.0.1"
